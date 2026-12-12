@@ -81,11 +81,25 @@ def recommend_recipes(
             a.recipe.recipe.id,
         )
     )
-    shortlisted = inspected[:limit]
+    # Evaluate bounded candidate classes before truncating final results.
+    # Covered recipes require no quotes; short recipes share one explicit
+    # quote budget. Unverified recipes are fallback results only.
+    covered = [a for a in inspected if a.status == "covered"][:limit]
+    short = [a for a in inspected if a.status == "short"][:limit]
+    unverified = [a for a in inspected if a.status == "unverified"][:limit]
+    candidates = (*covered, *short, *unverified)
     output: list[dict] = []
-    for assessment in shortlisted:
-        recipe = assessment.recipe
+    quote_attempts = 0
+    viable_count = 0
+    for assessment in candidates:
         status = assessment.status
+        if status == "short":
+            if viable_count >= limit or quote_attempts >= limit:
+                continue
+            quote_attempts += 1
+        elif status == "unverified" and len(output) >= limit:
+            continue
+        recipe = assessment.recipe
         estimated: dict | None = None
         if status == "covered":
             verdict = "on_hand"
@@ -115,6 +129,8 @@ def recommend_recipes(
                     verdict = "not_feasible"
         if household.history() != history:
             raise RecipeRecommendationConflict("household changed during market quote")
+        if verdict in ("on_hand", "within_budget"):
+            viable_count += 1
         output.append({
             "recipe_id": recipe.recipe.id,
             "name": recipe.recipe.name,
@@ -174,5 +190,5 @@ def recommend_recipes(
         )
     )
     return RecipeRecommendations(
-        tuple(output), category, categories, budget, len(subset),
+        tuple(output[:limit]), category, categories, budget, len(subset),
     )
