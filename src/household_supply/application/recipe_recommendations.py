@@ -81,7 +81,11 @@ def recommend_recipes(
             a.recipe.recipe.id,
         )
     )
-    shortlisted = inspected[:limit]
+    # Inspect the bounded shortlist before ranking, rather than letting
+    # unavailable or unaffordable early candidates hide viable alternatives.
+    # Market acquisition remains capped at six attempts, independent of the
+    # size of the recipe catalog or the requested result limit.
+    shortlisted = inspected[:MAX_RECOMMENDATION_QUOTES]
     output: list[dict] = []
     for assessment in shortlisted:
         recipe = assessment.recipe
@@ -174,5 +178,5 @@ def recommend_recipes(
         )
     )
     return RecipeRecommendations(
-        tuple(output), category, categories, budget, len(subset),
+        tuple(output[:limit]), category, categories, budget, len(subset),
     )

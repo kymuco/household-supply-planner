@@ -211,4 +211,7 @@ def test_multiple_categories_and_bounded_live_quote_attempts():
     assert by_category.status == 200, by_category.body
     assert by_category.body["returned_count"] <= 2
     assert all(row["category"] == selected for row in by_category.body["recommendations"])
-    assert market.calls <= 8
+    assert market.calls <= 12
+    # Each request may inspect six candidates even when the caller asks for two.
+    # The response limit remains independent of the bounded quote budget.
+    assert by_category.body["returned_count"] <= 2
