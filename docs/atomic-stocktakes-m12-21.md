@@ -42,8 +42,10 @@ Example JSON request:
 
 The CI tests cover malformed groups, conflicting identities, combined
 validation, durable restart/replay, injected append failure, the existing
-ASGI path and a mobile browser check that two selected products issue one
-batch POST. A green CI run is not proof of power-loss durability or a live
+ASGI path, a mobile browser check that two selected products issue one
+batch POST, and a browser fault-injection case where the server commits but
+the first response is lost: the exact same batch is retried without duplicate
+facts. A green CI run is not proof of power-loss durability or a live
 household session.
 
 SQLite provides atomic publication of the new group, not a global
