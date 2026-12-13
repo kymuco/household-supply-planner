@@ -58,10 +58,13 @@ class CountingTransport:
             OIL_URL: [_response(OIL_URL, "Oil", "190")],
         }
         self.calls: list[str] = []
+        self.on_get = None
 
     def get(self, url: str, *, timeout_seconds: float) -> HttpTextResponse:
         self.calls.append(url)
         assert timeout_seconds == 10.0
+        if self.on_get is not None:
+            self.on_get(url)
         versions = self.pages[url]
         return versions.pop(0) if len(versions) > 1 else versions[0]
 
@@ -284,3 +287,139 @@ def test_unverified_or_fully_covered_recipe_does_not_acquire_market():
     covered = _recommend(recipe, covered_household, planner, clock)
     assert covered.recommendations[0]["verdict"] == "on_hand"
     assert transport.calls == []
+
+
+def test_cache_hit_expiring_during_second_listing_is_refetched_before_batch_assembly():
+    _, _, planner, factory, transport, clock = _fixture()
+    scoped = replace(
+        planner,
+        provider_factory=factory.for_recommendation_request(max_observation_age=None),
+    )
+    first = scoped.plan(_request("milk"))
+    first_observation = first.market_compilation.batches[0].observations[0]
+    assert first_observation.observed_at == NOW
+
+    clock.value = NOW + timedelta(seconds=29)
+    transport.pages[MILK_URL] = [_response(MILK_URL, "Milk", "90")]
+
+    def delay_second_product(url):
+        if url == OIL_URL:
+            clock.value += timedelta(seconds=5)
+
+    transport.on_get = delay_second_product
+    second = scoped.plan(_request("milk", "oil"))
+    observations = {
+        obs.external_product_id: obs
+        for obs in second.market_compilation.batches[0].observations
+    }
+    refreshed_milk = observations[GlobusOnlineListing(MILK_URL).external_product_id]
+    assert transport.calls == [MILK_URL, OIL_URL, MILK_URL]
+    assert first_observation.price == Money(120, "KGS")
+    assert refreshed_milk.price == Money(90, "KGS")
+    assert refreshed_milk.observed_at == NOW + timedelta(seconds=34)
+    assert refreshed_milk.id != first_observation.id
+    assert refreshed_milk.source_ref == MILK_URL
+    assert second.market_compilation.snapshot.captured_at == clock.value
+    assert all(
+        second.market_compilation.snapshot.captured_at - obs.observed_at
+        <= timedelta(seconds=30)
+        for obs in observations.values()
+    )
+
+
+def test_expiring_cache_hit_refresh_failure_does_not_admit_old_quote_or_partial_cache():
+    _, _, planner, factory, transport, clock = _fixture()
+    scoped = replace(
+        planner,
+        provider_factory=factory.for_recommendation_request(max_observation_age=None),
+    )
+    scoped.plan(_request("milk"))
+    clock.value = NOW + timedelta(seconds=29)
+    transport.pages[MILK_URL] = [
+        HttpTextResponse(503, MILK_URL, "temporarily unavailable"),
+        _response(MILK_URL, "Milk", "90"),
+    ]
+    transport.on_get = lambda url: (
+        setattr(clock, "value", NOW + timedelta(seconds=34))
+        if url == OIL_URL else None
+    )
+    with pytest.raises(ApplicationMarketError):
+        scoped.plan(_request("milk", "oil"))
+    assert transport.calls == [MILK_URL, OIL_URL, MILK_URL]
+
+    # The successful oil fetch from the failed batch is not cached.
+    transport.on_get = None
+    clock.value = NOW + timedelta(seconds=35)
+    retry = scoped.plan(_request("milk", "oil"))
+    assert transport.calls == [MILK_URL, OIL_URL, MILK_URL, MILK_URL, OIL_URL]
+    assert retry.plan.status.value == "feasible"
+
+
+class _AdvanceOnSecondCapture:
+    def __init__(self, clock: MutableClock, *, seconds: int):
+        self.clock = clock
+        self.seconds = seconds
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls == 2:
+            self.clock.value = NOW + timedelta(seconds=self.seconds)
+        return self.clock.value
+
+
+def test_expired_after_batch_but_before_capture_retries_uncached_once():
+    items, household, planner, _, transport, clock = _fixture()
+    planner = replace(planner, clock=_AdvanceOnSecondCapture(clock, seconds=31))
+    transport.pages[MILK_URL] = [
+        _response(MILK_URL, "Milk", "120"),
+        _response(MILK_URL, "Milk", "90"),
+    ]
+    recipes = (
+        _recipe("r-a", items["milk"]),
+        _recipe("r-b", items["milk"]),
+    )
+    result = _recommend(recipes, household, planner, clock)
+    by_id = {row["recipe_id"]: row for row in result.recommendations}
+
+    assert transport.calls == [MILK_URL, MILK_URL]
+    assert by_id["r-a"]["estimated_purchase_cost"] == {
+        "amount": "120", "currency": "KGS",
+    }
+    assert by_id["r-b"]["estimated_purchase_cost"] == {
+        "amount": "90", "currency": "KGS",
+    }
+    assert all(row["verdict"] == "within_budget" for row in result.recommendations)
+
+
+def test_uncached_capture_retry_failure_is_not_marked_feasible():
+    items, household, planner, _, transport, clock = _fixture()
+    planner = replace(planner, clock=_AdvanceOnSecondCapture(clock, seconds=31))
+    transport.pages[MILK_URL] = [
+        _response(MILK_URL, "Milk", "120"),
+        HttpTextResponse(503, MILK_URL, "temporarily unavailable"),
+    ]
+    result = _recommend(
+        (_recipe("r-a", items["milk"]), _recipe("r-b", items["milk"])),
+        household, planner, clock,
+    )
+    by_id = {row["recipe_id"]: row for row in result.recommendations}
+    assert transport.calls == [MILK_URL, MILK_URL]
+    assert by_id["r-a"]["verdict"] == "within_budget"
+    assert by_id["r-b"]["verdict"] == "market_unavailable"
+    assert by_id["r-b"]["estimated_purchase_cost"] is None
+
+
+def test_capture_retry_respects_stricter_market_policy():
+    items, household, planner, _, transport, clock = _fixture()
+    planner = replace(
+        planner,
+        market_policy=MarketCompilationPolicy(max_observation_age=timedelta(seconds=5)),
+        clock=_AdvanceOnSecondCapture(clock, seconds=6),
+    )
+    result = _recommend(
+        (_recipe("r-a", items["milk"]), _recipe("r-b", items["milk"])),
+        household, planner, clock,
+    )
+    assert transport.calls == [MILK_URL, MILK_URL]
+    assert all(row["verdict"] == "within_budget" for row in result.recommendations)
