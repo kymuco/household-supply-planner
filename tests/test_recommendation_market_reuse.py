@@ -423,3 +423,45 @@ def test_capture_retry_respects_stricter_market_policy():
     )
     assert transport.calls == [MILK_URL, MILK_URL]
     assert all(row["verdict"] == "within_budget" for row in result.recommendations)
+
+
+def test_revalidation_is_bounded_when_refresh_itself_expires():
+    _, _, planner, factory, transport, clock = _fixture()
+
+    class ClockWithPostRefreshDelay:
+        def __init__(self):
+            self.remaining = 0
+
+        def __call__(self):
+            if self.remaining:
+                self.remaining -= 1
+                if self.remaining == 0:
+                    clock.value += timedelta(seconds=31)
+            return clock.value
+
+    controlled = ClockWithPostRefreshDelay()
+    factory = replace(factory, clock=controlled)
+    scoped = replace(
+        planner,
+        clock=controlled,
+        provider_factory=factory.for_recommendation_request(max_observation_age=None),
+    )
+    scoped.plan(_request("milk"))
+    clock.value = NOW + timedelta(seconds=29)
+
+    def delay(url):
+        if url == OIL_URL:
+            clock.value = NOW + timedelta(seconds=34)
+        elif url == MILK_URL and transport.calls.count(MILK_URL) == 2:
+            # The second milk GET is the sole bounded revalidation.
+            # Its observed_at and inner acquired_at stay at t=34, but the
+            # outer batch clock advances to t=65 before publication.
+            controlled.remaining = 3
+
+    transport.on_get = delay
+    with pytest.raises(ApplicationMarketError):
+        scoped.plan(_request("milk", "oil"))
+
+    assert transport.calls == [MILK_URL, OIL_URL, MILK_URL]
+    assert clock.value == NOW + timedelta(seconds=65)
+    # No second revalidation loop and no stale batch accepted.
