@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable
 
-from household_supply.domain import CatalogSnapshot
+from household_supply.domain import CatalogSnapshot, MarketAcquisitionBatch, MarketObservation
+
+from ..provider import MarketProvider
 
 from .globus_online import (
     GlobusOnlineDemoProvider,
@@ -133,3 +135,80 @@ class GlobusCatalogProviderFactory:
         if self.clock is not None:
             kwargs["clock"] = self.clock
         return (GlobusOnlineDemoProvider(**kwargs),)
+
+    def for_recommendation_request(
+        self, *, max_observation_age: timedelta | None,
+    ) -> Callable[[frozenset[str]], tuple[MarketProvider, ...]]:
+        """Create a private, bounded evidence cache for ONE recommendation request.
+
+        The normal factory remains uncached. Each selected provider still emits
+        only the listings bound to that recipe's exact missing Item IDs.
+        """
+        if max_observation_age is not None and max_observation_age < timedelta(0):
+            raise ValueError("maximum observation age must not be negative")
+        reuse_age = timedelta(seconds=30)
+        if max_observation_age is not None:
+            reuse_age = min(reuse_age, max_observation_age)
+        cache: dict[tuple[str, str, str], MarketObservation] = {}
+
+        def select(item_ids: frozenset[str]) -> tuple[MarketProvider, ...]:
+            return tuple(
+                _RequestScopedGlobusProvider(provider, cache, reuse_age)
+                for provider in self(item_ids)
+            )
+
+        return select
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestScopedGlobusProvider:
+    """Reuse original immutable observations, never mint fresh timestamps on hits."""
+
+    delegate: GlobusOnlineDemoProvider
+    cache: dict[tuple[str, str, str], MarketObservation]
+    max_reuse_age: timedelta
+
+    @property
+    def provider_id(self) -> str:
+        return self.delegate.provider_id
+
+    def acquire(self) -> MarketAcquisitionBatch:
+        observations: list[MarketObservation] = []
+        newly_acquired: dict[tuple[str, str, str], MarketObservation] = {}
+        for listing in self.delegate.listings:
+            key = (listing.url, listing.seller_id, listing.external_product_id)
+            cached = self.cache.get(key)
+            if cached is not None:
+                now = self.delegate.clock()
+                if now.tzinfo is None or now.utcoffset() is None:
+                    raise ValueError("Globus provider clock must return timezone-aware datetime")
+                if now < cached.observed_at:
+                    raise ValueError("Globus provider clock moved backwards during acquisition")
+                if now - cached.observed_at <= self.max_reuse_age:
+                    observations.append(cached)
+                    continue
+
+            # Delegate every real fetch, redirect check and parse to the
+            # existing adapter. A failed multi-listing acquisition commits
+            # nothing to the cache, so later recipes can retry normally.
+            single = GlobusOnlineDemoProvider(
+                (listing,),
+                transport=self.delegate.transport,
+                timeout_seconds=self.delegate.timeout_seconds,
+                clock=self.delegate.clock,
+            )
+            batch = single.acquire()
+            observation = batch.observations[0]
+            newly_acquired[key] = observation
+            observations.append(observation)
+
+        acquired_at = self.delegate.clock()
+        if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
+            raise ValueError("Globus provider clock must return timezone-aware datetime")
+        if observations and acquired_at < max(obs.observed_at for obs in observations):
+            raise ValueError("Globus provider clock moved backwards during acquisition")
+        batch = MarketAcquisitionBatch(
+            self.provider_id, acquired_at, tuple(observations),
+        )
+        self.cache.update(newly_acquired)
+        return batch
