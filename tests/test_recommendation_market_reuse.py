@@ -272,7 +272,8 @@ def test_unverified_or_fully_covered_recipe_does_not_acquire_market():
     result = _recommend(recipe, unknown, planner, clock)
     assert result.recommendations[0]["verdict"] == "inventory_unverified"
 
-    household.record(InventoryCorrection(
+    covered_household = HouseholdLearningService(InMemoryHouseholdEventRepository())
+    covered_household.record(InventoryCorrection(
         event_id=HouseholdEventId("covered-milk"),
         item=items["milk"],
         quantity_on_hand=Quantity(2, "l"),
@@ -280,6 +281,6 @@ def test_unverified_or_fully_covered_recipe_does_not_acquire_market():
         recorded_at=NOW,
         reason="measured covered",
     ))
-    covered = _recommend(recipe, household, planner, clock)
+    covered = _recommend(recipe, covered_household, planner, clock)
     assert covered.recommendations[0]["verdict"] == "on_hand"
     assert transport.calls == []
