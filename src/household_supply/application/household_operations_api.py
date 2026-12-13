@@ -85,6 +85,25 @@ def parse_stocktake_payload(payload: Mapping[str, Any]) -> StocktakeCommand:
         raise JsonPayloadError(f"stocktake request: {exc}") from exc
 
 
+def parse_stocktake_batch_payload(
+    payload: Mapping[str, Any],
+) -> tuple[HouseholdEventId, tuple[StocktakeCommand, ...]]:
+    obj = _require_mapping(payload, label="stocktake batch request")
+    _require_keys(
+        obj,
+        label="stocktake batch request",
+        required={"batch_id", "stocktakes"},
+    )
+    try:
+        batch_id = HouseholdEventId(_require_string(obj["batch_id"], label="batch_id"))
+    except ValueError as exc:
+        raise JsonPayloadError(f"batch_id: {exc}") from exc
+    raw = obj["stocktakes"]
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 32:
+        raise JsonPayloadError("stocktake batch requires a JSON array of 1-32 items")
+    return batch_id, tuple(parse_stocktake_payload(entry) for entry in raw)
+
+
 def parse_purchase_confirmation_payload(
     payload: Mapping[str, Any],
 ) -> PurchaseConfirmationCommand:
@@ -242,7 +261,7 @@ class HouseholdClosedLoopJsonApi:
         if method.strip().upper() != "POST":
             return False
         target = urlsplit(path)
-        if target.path in {"/plans", "/household/stocktakes", "/household/purchases"}:
+        if target.path in {"/plans", "/household/stocktakes", "/household/stocktakes/batch", "/household/purchases"}:
             return True
         return target.path.startswith("/plans/") and target.path.endswith("/purchases")
 
@@ -291,6 +310,25 @@ class HouseholdClosedLoopJsonApi:
                 return JsonApiResponse(
                     200,
                     {"reports": [serialize_depletion_report(report) for report in reports]},
+                )
+
+            if target.path == "/household/stocktakes/batch":
+                if normalized_method != "POST":
+                    return JsonApiResponse(405, {"error": "method_not_allowed"})
+                if payload is None:
+                    return JsonApiResponse(
+                        400, {"error": "invalid_request", "detail": "missing JSON body"}
+                    )
+                batch_id, commands = parse_stocktake_batch_payload(payload)
+                events = self.operations.record_stocktake_batch(batch_id, commands)
+                return JsonApiResponse(
+                    201,
+                    {
+                        "batch_id": batch_id.value,
+                        "event_count": len(events),
+                        "events": [serialize_household_event(event) for event in events],
+                        "household": serialize_household_state(self.operations.state()),
+                    },
                 )
 
             if target.path == "/household/stocktakes":

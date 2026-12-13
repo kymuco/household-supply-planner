@@ -205,6 +205,22 @@ class HouseholdBatchJournal:
         if [e[0] for e in stored] != [e.event_id.value for e in events]:
             raise BatchJournalError("batch event index inconsistent with payload")
 
+    def get_batch(self, batch_id: str) -> tuple[HouseholdEvent, ...] | None:
+        """Read a committed batch and verify both payload and member index."""
+        batch_id = HouseholdEventId(batch_id).value
+        try:
+            with self.connection() as conn:
+                row = conn.execute(
+                    "SELECT payload FROM batches WHERE batch_id=?", (batch_id,)
+                ).fetchone()
+                if row is None:
+                    return None
+                events = self._decode(row[0], expected_id=batch_id)
+                self._check_index(conn, batch_id, events)
+                return events
+        except sqlite3.DatabaseError as exc:
+            raise BatchJournalError("cannot read committed household batch") from exc
+
     def member_exists(self, event_id: HouseholdEventId, *, conn=None) -> bool:
         if conn is not None:
             return conn.execute(

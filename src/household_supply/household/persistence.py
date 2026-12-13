@@ -292,6 +292,8 @@ class HouseholdEventRepository(Protocol):
 
     def append_batch(self, batch_id: str, events: tuple[HouseholdEvent, ...]) -> None: ...
 
+    def get_batch(self, batch_id: str) -> tuple[HouseholdEvent, ...] | None: ...
+
     def get(self, event_id: HouseholdEventId) -> HouseholdEvent | None: ...
 
     def history(self) -> HouseholdHistory: ...
@@ -328,6 +330,10 @@ class InMemoryHouseholdEventRepository:
         # Single in-memory operation: cannot expose intermediate membership.
         self._events.update({event.event_id: event for event in events})
         self._batches[batch_id] = events
+
+    def get_batch(self, batch_id: str) -> tuple[HouseholdEvent, ...] | None:
+        HouseholdEventId(batch_id)
+        return self._batches.get(batch_id)
 
     def get(self, event_id: HouseholdEventId) -> HouseholdEvent | None:
         return self._events.get(event_id)
@@ -389,6 +395,14 @@ class FileHouseholdEventRepository:
         except BatchJournalError as exc:
             raise HouseholdEventRepositoryError(
                 f"cannot commit atomic household batch: {exc}"
+            ) from exc
+
+    def get_batch(self, batch_id: str) -> tuple[HouseholdEvent, ...] | None:
+        try:
+            return self._batch_journal.get_batch(batch_id)
+        except BatchJournalError as exc:
+            raise HouseholdEventCorruptionError(
+                "cannot verify committed household batch"
             ) from exc
 
     def append(self, event: HouseholdEvent) -> None:

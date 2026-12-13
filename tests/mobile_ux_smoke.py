@@ -225,8 +225,19 @@ def first_batch(browser) -> None:
             By.ID, "stocktake-pending-label"
         ).text
         screenshot(browser, "02-two-pending")
+        # Both pantry edits must use one atomic request, not two partial writes.
+        browser.execute_script("""
+            window.__stockBatchCalls = 0;
+            window.__stockOriginalFetch = window.fetch.bind(window);
+            window.fetch = (...args) => {
+              if (args[0] === "/household/stocktakes/batch") window.__stockBatchCalls++;
+              return window.__stockOriginalFetch(...args);
+            };
+        """)
         browser.find_element(By.ID, "save-pending-stocktakes").click()
         wait.until(lambda d: len(cards(d)) == 2)
+        assert browser.execute_script("return window.__stockBatchCalls") == 1
+        browser.execute_script("window.fetch = window.__stockOriginalFetch;")
         wait.until(lambda d: "hidden" in d.find_element(
             By.ID, "stocktake-actions"
         ).get_attribute("class").split())
