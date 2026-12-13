@@ -7,7 +7,7 @@ preview token, persists a plan, or authorizes a household purchase.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Callable
 
@@ -85,6 +85,7 @@ def recommend_recipes(
     )
     shortlisted = inspected[:limit]
     quote_planner = planner
+    quote_reuse_age: timedelta | None = None
     if (
         any(assessment.status == "short" for assessment in shortlisted)
         and isinstance(planner, DemandScopedPlanApplicationService)
@@ -93,6 +94,11 @@ def recommend_recipes(
         # Only the supported demand-scoped Globus path opts in. The factory
         # and cache are private to this invocation; other planner calls,
         # recommendation requests and recipe confirmation remain fresh.
+        quote_reuse_age = timedelta(seconds=30)
+        if planner.market_policy.max_observation_age is not None:
+            quote_reuse_age = min(
+                quote_reuse_age, planner.market_policy.max_observation_age,
+            )
         quote_planner = replace(
             planner,
             provider_factory=planner.provider_factory.for_recommendation_request(
@@ -114,6 +120,19 @@ def recommend_recipes(
             assert request is not None
             try:
                 result = quote_planner.plan(request)
+                if quote_reuse_age is not None:
+                    captured_at = result.market_compilation.snapshot.captured_at
+                    if any(
+                        captured_at - observation.observed_at > quote_reuse_age
+                        for batch in result.market_compilation.batches
+                        for observation in batch.observations
+                    ):
+                        # A cache hit can age after provider assembly but before
+                        # the application captures its snapshot. The default
+                        # compiler has no maximum-age policy. Retry this exact
+                        # recipe once through the original uncached planner,
+                        # rather than rank a quote based on expired evidence.
+                        result = planner.plan(request)
             except ApplicationMarketError:
                 verdict = "market_unavailable"
             else:
