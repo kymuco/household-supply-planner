@@ -95,7 +95,8 @@
       open.addEventListener("click", () => openRecipe(item));
     }
     status.textContent = `Показано ${data.returned_count} из ${data.available_count} рецептов. ` +
-      "Это оценка на текущий момент; сохранение плана требует отдельного подтверждения.";
+      "Проверяется не более шести вариантов докупки, это не полный поиск по рынку. " +
+      "Сохранение плана требует отдельного подтверждения.";
   }
   async function suggest(event) {
     event.preventDefault();

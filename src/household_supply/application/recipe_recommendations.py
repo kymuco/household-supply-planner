@@ -46,7 +46,7 @@ def recommend_recipes(
     limit: int,
     clock: Callable[[], datetime],
 ) -> RecipeRecommendations:
-    """Rank at most six matching recipes with bounded current market quotes.
+    """Return up to limit recipes after at most six market quote attempts.
 
     A recipe with unverified pantry ingredients is never quoted. A failed
     market acquisition cannot become an invented zero cost or a feasible
@@ -81,40 +81,66 @@ def recommend_recipes(
             a.recipe.recipe.id,
         )
     )
-    shortlisted = inspected[:limit]
-    output: list[dict] = []
-    for assessment in shortlisted:
-        recipe = assessment.recipe
-        status = assessment.status
-        estimated: dict | None = None
-        if status == "covered":
-            verdict = "on_hand"
-            estimated = {"amount": "0", "currency": budget.currency}
-        elif status == "unverified":
-            verdict = "inventory_unverified"
-        else:
-            request = recipe_missing_request(assessment, budget=budget)
-            assert request is not None
-            try:
-                result = planner.plan(request)
-            except ApplicationMarketError:
-                verdict = "market_unavailable"
-            else:
-                if result.plan.status.value == "feasible":
-                    cost = result.plan.total_cost
-                    if cost.currency != budget.currency or cost.amount > budget.amount:
-                        raise ValueError("planner returned price outside hard budget")
-                    verdict = "within_budget"
-                    estimated = {
-                        "amount": format(cost.amount.normalize(), "f"),
-                        "currency": cost.currency,
-                    }
-                else:
-                    # No claim that this is *solely* a budget issue. Offers
-                    # could be missing, unavailable or incompatible.
-                    verdict = "not_feasible"
+    # A display slot is not a market quote. Scan all known-on-hand recipes
+    # without acquisition, then spend at most six quotes on verified shortages.
+    # A failed quote must not hide a later feasible option in this bounded pool.
+    evaluated: list[tuple[RecipeAssessment, str, dict | None]] = [
+        (assessment, "on_hand", {"amount": "0", "currency": budget.currency})
+        for assessment in inspected
+        if assessment.status == "covered"
+    ][:limit]
+    usable_count = len(evaluated)
+    quote_attempts = 0
+    for assessment in inspected:
+        if assessment.status != "short":
+            continue
+        if usable_count >= limit or quote_attempts >= MAX_RECOMMENDATION_QUOTES:
+            break
         if household.history() != history:
             raise RecipeRecommendationConflict("household changed during market quote")
+        request = recipe_missing_request(assessment, budget=budget)
+        assert request is not None
+        quote_attempts += 1
+        estimated: dict | None = None
+        try:
+            result = planner.plan(request)
+        except ApplicationMarketError:
+            verdict = "market_unavailable"
+        else:
+            if result.plan.status.value == "feasible":
+                cost = result.plan.total_cost
+                if cost.currency != budget.currency or cost.amount > budget.amount:
+                    raise ValueError("planner returned price outside hard budget")
+                verdict = "within_budget"
+                estimated = {
+                    "amount": format(cost.amount.normalize(), "f"),
+                    "currency": cost.currency,
+                }
+            else:
+                # Missing, unavailable or incompatible offers may be the cause.
+                verdict = "not_feasible"
+        if household.history() != history:
+            raise RecipeRecommendationConflict("household changed during market quote")
+        evaluated.append((assessment, verdict, estimated))
+        if verdict == "within_budget":
+            usable_count += 1
+
+    # Unknown pantry quantities cannot be priced. They are only fallbacks
+    # when the evaluated candidates do not fill the requested display.
+    if len(evaluated) < limit:
+        unverified = [
+            (assessment, "inventory_unverified", None)
+            for assessment in inspected
+            if assessment.status == "unverified"
+        ]
+        evaluated.extend(unverified[:limit - len(evaluated)])
+    if household.history() != history:
+        raise RecipeRecommendationConflict("household changed during recipe assessment")
+
+    output: list[dict] = []
+    for assessment, verdict, estimated in evaluated:
+        recipe = assessment.recipe
+        status = assessment.status
         output.append({
             "recipe_id": recipe.recipe.id,
             "name": recipe.recipe.name,
@@ -174,5 +200,5 @@ def recommend_recipes(
         )
     )
     return RecipeRecommendations(
-        tuple(output), category, categories, budget, len(subset),
+        tuple(output[:limit]), category, categories, budget, len(subset),
     )

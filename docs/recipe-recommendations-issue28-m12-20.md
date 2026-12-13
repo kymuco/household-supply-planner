@@ -55,10 +55,16 @@ not a stale recommendation.
 
 ## Market cost and safety policy
 
-- Recommendation candidate selection is deterministic before market access:
-  sorted known-on-hand/short/unverified + fewest deficits + stable recipe name.
-  Only the top 1–6 candidates are priced, **not the entire catalog**.
-  The caller can request a category to narrow the shortlist.
+- Pantry assessments and candidate ordering are deterministic before market
+  access: known-on-hand, verified shortages, then unverified quantities;
+  stable tie-breaks use deficit count, name and recipe ID. Fully covered recipes
+  are evaluated across the filtered catalog **without market calls**.
+- The response `limit` caps displayed recipes, **not** market quote attempts.
+  Up to **six** verified-shortage recipes are quoted in stable order, stopping
+  early when enough covered/affordable recipes fill the display. An infeasible
+  or unavailable quote does not prevent another candidate inside that bounded
+  quote window from being considered. Unknown pantry quantities are never quoted.
+  A category filter still narrows the catalog before assessment.
 - Pricing uses the **existing typed `ApplicationPlanner.plan()`** with a
   single recipe's exact missing demands and hard budget; no proportional
   ingredient cost approximation and no new seller identity matching.
@@ -86,7 +92,11 @@ open the exact recipe details, quote it again and save the plan only
 after a separate confirmation. Original shopping/stocktake/mobile gates
 continue unchanged.
 
-**Current limitation:** this version quotes at most six selected
-catalog-covered recipes per request to bound retailer API calls. It does
-not attempt unbounded cross-catalog global lowest-price selection,
-personalized taste learning, OCR, or store checkout.
+**Current limitation:** no more than six verified-shortage candidates are
+quoted per request. A feasible seventh shortage can still be missed when the
+first six are not viable; this is **not** an exhaustive or globally cheapest
+market search. The hard quote cap may be reached even when `limit=1`.
+No personalized taste learning, OCR or store checkout is attempted.
+The new selection regression tests use an offline deterministic planner stub;
+real-provider behavior and end-to-end browser results still require CI or
+separate observed verification.
