@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from examples.m11_local_web import build_demo_app
 from household_supply.application.service import ApplicationMarketError
+from household_supply.application.recipe_catalog import CuratedRecipe
+from household_supply.application.recipe_recommendations import recommend_recipes
+from household_supply.domain import Money, PlanStatus, Quantity, Recipe, RecipeIngredient
 
 
 def _stock(api, item, amount, unit, number):
@@ -212,3 +216,128 @@ def test_multiple_categories_and_bounded_live_quote_attempts():
     assert by_category.body["returned_count"] <= 2
     assert all(row["category"] == selected for row in by_category.body["recommendations"])
     assert market.calls <= 8
+
+
+def _synthetic_candidate(item, recipe_id, name, amount, unit):
+    """Exact single-ingredient recipe for deterministic shortlist experiments."""
+    return CuratedRecipe(
+        Recipe(
+            recipe_id, name, 2,
+            (RecipeIngredient(item, Quantity(amount, unit)),),
+        ),
+        "завтрак", "fixture", ("Приготовить.",),
+    )
+
+
+class _SequenceMarket:
+    """Offline planner stub: the Nth quote alone can be feasible."""
+
+    def __init__(self, catalog, *, feasible_at=None):
+        self.catalog = catalog
+        self.feasible_at = feasible_at
+        self.calls = []
+
+    def plan(self, request):
+        self.calls.append(request)
+        if len(self.calls) == self.feasible_at:
+            return SimpleNamespace(plan=SimpleNamespace(
+                status=PlanStatus.FEASIBLE,
+                total_cost=Money("80", "KGS"),
+            ))
+        return SimpleNamespace(plan=SimpleNamespace(status=PlanStatus.INFEASIBLE))
+
+
+def _rank_fixture(app, recipes, market, *, limit):
+    return recommend_recipes(
+        recipes=recipes,
+        household=app.api.recipe_api.household,
+        planner=market,
+        budget=Money("100", "KGS"),
+        category="all",
+        limit=limit,
+        clock=app.api.recipe_api.clock,
+    )
+
+
+def test_covered_display_slot_does_not_hide_sixth_affordable_quote(tmp_path):
+    app = build_demo_app(tmp_path)
+    _stock(app.api, "rice", "0", "kg", 1)
+    _stock(app.api, "milk", "1", "l", 2)
+    items = {sku.item.id: sku.item for sku in app.api.catalog.skus}
+    covered = _synthetic_candidate(items["milk"], "covered", "Covered", "100", "ml")
+    shorts = tuple(
+        _synthetic_candidate(items["rice"], f"short-{i}", f"Short {i:02d}", "100", "g")
+        for i in range(6)
+    )
+    before = app.api.handle("GET", "/household/history").body
+    market = _SequenceMarket(app.api.catalog, feasible_at=6)
+    result = _rank_fixture(app, (covered, *shorts), market, limit=6)
+
+    assert result.available_count == 7
+    assert len(result.recommendations) == 6
+    assert [row["recipe_id"] for row in result.recommendations[:2]] == [
+        "covered", "short-5",
+    ]
+    assert [row["verdict"] for row in result.recommendations[:2]] == [
+        "on_hand", "within_budget",
+    ]
+    assert result.recommendations[1]["estimated_purchase_cost"] == {
+        "amount": "80", "currency": "KGS",
+    }
+    assert sum(row["verdict"] == "not_feasible" for row in result.recommendations) == 4
+    assert len(market.calls) == 6
+    assert all(request.budget == Money("100", "KGS") for request in market.calls)
+    assert all(
+        tuple(demand.item_id for demand in request.demands) == ("rice",)
+        for request in market.calls
+    )
+    assert app.api.handle("GET", "/household/history").body == before
+    assert app.api.handle("GET", "/plans?limit=10").body["plans"] == []
+    assert app.api.recipe_api.confirmation.pending == {}
+
+    # A fully covered result must not trigger market acquisition at all.
+    unused = _SequenceMarket(app.api.catalog, feasible_at=1)
+    one = _rank_fixture(app, (covered, *shorts), unused, limit=1)
+    assert one.recommendations[0]["recipe_id"] == "covered"
+    assert unused.calls == []
+
+
+def test_small_display_limit_checks_past_failed_candidate(tmp_path):
+    app = build_demo_app(tmp_path)
+    _stock(app.api, "rice", "0", "kg", 1)
+    rice = next(sku.item for sku in app.api.catalog.skus if sku.item.id == "rice")
+    recipes = tuple(
+        _synthetic_candidate(rice, f"short-{i}", f"Short {i:02d}", "100", "g")
+        for i in range(3)
+    )
+    market = _SequenceMarket(app.api.catalog, feasible_at=2)
+    result = _rank_fixture(app, recipes, market, limit=1)
+
+    assert result.available_count == 3
+    assert len(result.recommendations) == 1
+    assert result.recommendations[0]["recipe_id"] == "short-1"
+    assert result.recommendations[0]["verdict"] == "within_budget"
+    assert len(market.calls) == 2
+
+
+def test_failed_shortlist_stops_at_six_quotes_and_is_repeatable(tmp_path):
+    app = build_demo_app(tmp_path)
+    _stock(app.api, "rice", "0", "kg", 1)
+    rice = next(sku.item for sku in app.api.catalog.skus if sku.item.id == "rice")
+    recipes = tuple(
+        _synthetic_candidate(rice, f"short-{i}", f"Short {i:02d}", "100", "g")
+        for i in range(8)
+    )
+    before = app.api.handle("GET", "/household/history").body
+    first_market = _SequenceMarket(app.api.catalog)
+    second_market = _SequenceMarket(app.api.catalog)
+    first = _rank_fixture(app, recipes, first_market, limit=1)
+    second = _rank_fixture(app, tuple(reversed(recipes)), second_market, limit=1)
+
+    assert first.available_count == second.available_count == 8
+    assert first.recommendations == second.recommendations
+    assert first.recommendations[0]["recipe_id"] == "short-0"
+    assert first.recommendations[0]["verdict"] == "not_feasible"
+    assert len(first_market.calls) == len(second_market.calls) == 6
+    assert app.api.handle("GET", "/household/history").body == before
+    assert app.api.handle("GET", "/plans?limit=10").body["plans"] == []
