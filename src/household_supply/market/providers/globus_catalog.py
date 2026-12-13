@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Callable
 
-from household_supply.domain import CatalogSnapshot
+from household_supply.domain import CatalogSnapshot, MarketAcquisitionBatch, MarketObservation
+
+from ..provider import MarketProvider
 
 from .globus_online import (
     GlobusOnlineDemoProvider,
+    GlobusOnlineFetchError,
     GlobusOnlineListing,
     HttpTextTransport,
 )
@@ -133,3 +136,116 @@ class GlobusCatalogProviderFactory:
         if self.clock is not None:
             kwargs["clock"] = self.clock
         return (GlobusOnlineDemoProvider(**kwargs),)
+
+    def for_recommendation_request(
+        self, *, max_observation_age: timedelta | None,
+    ) -> Callable[[frozenset[str]], tuple[MarketProvider, ...]]:
+        """Create a private, bounded evidence cache for ONE recommendation request.
+
+        The normal factory remains uncached. Each selected provider still emits
+        only the listings bound to that recipe's exact missing Item IDs.
+        """
+        if max_observation_age is not None and max_observation_age < timedelta(0):
+            raise ValueError("maximum observation age must not be negative")
+        reuse_age = timedelta(seconds=30)
+        if max_observation_age is not None:
+            reuse_age = min(reuse_age, max_observation_age)
+        cache: dict[tuple[str, str, str], MarketObservation] = {}
+
+        def select(item_ids: frozenset[str]) -> tuple[MarketProvider, ...]:
+            return tuple(
+                _RequestScopedGlobusProvider(provider, cache, reuse_age)
+                for provider in self(item_ids)
+            )
+
+        return select
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestScopedGlobusProvider:
+    """Reuse original immutable observations, never mint fresh timestamps on hits."""
+
+    delegate: GlobusOnlineDemoProvider
+    cache: dict[tuple[str, str, str], MarketObservation]
+    max_reuse_age: timedelta
+
+    @property
+    def provider_id(self) -> str:
+        return self.delegate.provider_id
+
+    def acquire(self) -> MarketAcquisitionBatch:
+        def fetch_one(listing: GlobusOnlineListing) -> MarketObservation:
+            # Keep redirect, identity, HTTP and parsing checks in the
+            # existing adapter, even for a bounded revalidation fetch.
+            single = GlobusOnlineDemoProvider(
+                (listing,),
+                transport=self.delegate.transport,
+                timeout_seconds=self.delegate.timeout_seconds,
+                clock=self.delegate.clock,
+            )
+            return single.acquire().observations[0]
+
+        observations: list[MarketObservation] = []
+        newly_acquired: dict[tuple[str, str, str], MarketObservation] = {}
+        reused_indexes: list[int] = []
+        for listing in self.delegate.listings:
+            key = (listing.url, listing.seller_id, listing.external_product_id)
+            cached = self.cache.get(key)
+            if cached is not None:
+                now = self.delegate.clock()
+                if now.tzinfo is None or now.utcoffset() is None:
+                    raise ValueError("Globus provider clock must return timezone-aware datetime")
+                if now < cached.observed_at:
+                    raise ValueError("Globus provider clock moved backwards during acquisition")
+                if now - cached.observed_at <= self.max_reuse_age:
+                    reused_indexes.append(len(observations))
+                    observations.append(cached)
+                    continue
+
+            # A failed multi-listing acquisition commits no partial results.
+            observation = fetch_one(listing)
+            newly_acquired[key] = observation
+            observations.append(observation)
+
+        acquired_at = self.delegate.clock()
+        if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
+            raise ValueError("Globus provider clock must return timezone-aware datetime")
+        if observations and acquired_at < max(obs.observed_at for obs in observations):
+            raise ValueError("Globus provider clock moved backwards during acquisition")
+
+        # A cache hit can expire while later listings are fetched. Revalidate
+        # only those hits that crossed the age boundary at batch assembly.
+        # Each selected listing is refetched at most ONCE; never loop until
+        # the clock or a changing retailer appears to settle.
+        refreshed = False
+        for index in reused_indexes:
+            if acquired_at - observations[index].observed_at <= self.max_reuse_age:
+                continue
+            listing = self.delegate.listings[index]
+            key = (listing.url, listing.seller_id, listing.external_product_id)
+            observation = fetch_one(listing)
+            observations[index] = observation
+            newly_acquired[key] = observation
+            refreshed = True
+
+        if refreshed:
+            acquired_at = self.delegate.clock()
+            if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
+                raise ValueError("Globus provider clock must return timezone-aware datetime")
+            if acquired_at < max(obs.observed_at for obs in observations):
+                raise ValueError("Globus provider clock moved backwards during acquisition")
+            if any(
+                acquired_at - observations[index].observed_at > self.max_reuse_age
+                for index in reused_indexes
+            ):
+                # A refresh itself can take long enough to expire another hit.
+                # Fail closed rather than silently admit stale cached evidence.
+                raise GlobusOnlineFetchError(
+                    "reused Globus observation expired during bounded revalidation"
+                )
+
+        batch = MarketAcquisitionBatch(
+            self.provider_id, acquired_at, tuple(observations),
+        )
+        self.cache.update(newly_acquired)
+        return batch
