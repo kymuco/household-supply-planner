@@ -171,6 +171,7 @@ ProcurementPlan != PurchaseEvent
 * durable plan history;
 * append-only household event history;
 * stocktakes и purchase confirmations;
+* атомарное сохранение 1–32 выбранных остатков одной операцией с безопасным повтором по тому же batch ID;
 * depletion learning;
 * recurring replenishment;
 * Russian-first mobile-friendly local web UI;

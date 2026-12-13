@@ -10,6 +10,8 @@ const state = {
   activeContext: null,
   mustHaves: new Map(),
   pendingStocktakes: new Map(),
+  stocktakeBatchId: null,
+  stocktakeNeedsRetry: false,
   savingStocktakes: false,
   showAllStockItems: false,
   shoppingSession: null,
@@ -402,6 +404,11 @@ function sameQuantity(left, right) {
 }
 
 function queueStocktake(itemId, quantity) {
+  if (state.stocktakeNeedsRetry) {
+    showToast("Результат предыдущего сохранения неизвестен. Повторите его или отмените и обновите остатки.", true);
+    return;
+  }
+  state.stocktakeBatchId = null;
   const balance = balanceForItem(itemId);
   if (balance && sameQuantity(balance.quantity, quantity)) {
     state.pendingStocktakes.delete(itemId);
@@ -418,7 +425,9 @@ function renderStocktakeActions() {
   const actions = byId("stocktake-actions");
   const count = state.pendingStocktakes.size;
   actions.classList.toggle("hidden", count === 0);
-  byId("stocktake-pending-label").textContent = `Изменено товаров: ${count}`;
+  byId("stocktake-pending-label").textContent = state.stocktakeNeedsRetry
+    ? `Проверить сохранение ${count} товаров — повторите запрос`
+    : `Изменено товаров: ${count}`;
 
   const discard = byId("discard-pending-stocktakes");
   const save = byId("save-pending-stocktakes");
@@ -426,6 +435,7 @@ function renderStocktakeActions() {
   save.disabled = state.savingStocktakes || count === 0;
   save.textContent = state.savingStocktakes
     ? "Сохраняем…"
+    : state.stocktakeNeedsRetry ? `Повторить сохранение (${count})`
     : `Сохранить изменения (${count})`;
 }
 
@@ -501,6 +511,7 @@ function stockVerificationHints(asOf, history, reports, confirmedIds) {
 }
 
 function renderHome() {
+  const stocktakeLocked = state.savingStocktakes || state.stocktakeNeedsRetry;
   const container = byId("home-items");
   container.replaceChildren();
 
@@ -617,7 +628,7 @@ function renderHome() {
       button.className = "stock-choice";
       button.classList.toggle("selected", selected);
       button.textContent = label;
-      button.disabled = state.savingStocktakes;
+      button.disabled = stocktakeLocked;
       button.setAttribute("aria-pressed", selected ? "true" : "false");
       button.setAttribute("aria-label", `${item.name}: ${accessibleLabel}`);
       button.addEventListener("click", () => queueStocktake(item.item_id, quantity));
@@ -630,7 +641,7 @@ function renderHome() {
     other.classList.toggle("selected", Boolean(pending) && !pendingMatchesPreset);
     other.textContent = "…";
     other.title = "Другое количество";
-    other.disabled = state.savingStocktakes;
+    other.disabled = stocktakeLocked;
     other.setAttribute("aria-label", `${item.name}: другое количество`);
     choices.appendChild(other);
     card.appendChild(choices);
@@ -645,7 +656,7 @@ function renderHome() {
     input.autocomplete = "off";
     input.placeholder = "например, 0,7";
     input.required = true;
-    input.disabled = state.savingStocktakes;
+    input.disabled = stocktakeLocked;
     label.append(labelText, input);
     const unit = document.createElement("span");
     unit.className = "custom-unit";
@@ -654,7 +665,7 @@ function renderHome() {
     choose.type = "submit";
     choose.className = "secondary-button";
     choose.textContent = "Выбрать";
-    choose.disabled = state.savingStocktakes;
+    choose.disabled = stocktakeLocked;
     custom.append(label, unit, choose);
     other.addEventListener("click", () => {
       custom.classList.toggle("visible");
@@ -675,48 +686,70 @@ function renderHome() {
 
 async function savePendingStocktakes() {
   if (state.savingStocktakes || state.pendingStocktakes.size === 0) return;
+  if (state.pendingStocktakes.size > 32) {
+    showToast("За одно сохранение можно обновить не более 32 товаров.", true);
+    return;
+  }
+
+  // Reuse this exact intent on uncertain network outcomes. Never generate a
+  // second event set merely because the first response was lost.
+  if (!state.stocktakeBatchId) state.stocktakeBatchId = eventId("stockbatch");
+  const entries = [...state.pendingStocktakes.entries()].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0
+  );
+  for (const [, pending] of entries) {
+    if (!pending.eventId) pending.eventId = eventId("stocktake");
+  }
+  const batchId = state.stocktakeBatchId;
+  const expectedIds = entries.map(([, pending]) => pending.eventId).sort();
 
   state.savingStocktakes = true;
   renderHome();
-
-  let saved = 0;
+  let saved = false;
   let failure = null;
-  const entries = [...state.pendingStocktakes.entries()];
-
-  for (const [itemId, pending] of entries) {
-    if (!pending.eventId) pending.eventId = eventId("stocktake");
-    try {
-      const response = await request("/household/stocktakes", {
-        method: "POST",
-        body: JSON.stringify({
+  let refreshFailure = null;
+  try {
+    const response = await request("/household/stocktakes/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        batch_id: batchId,
+        stocktakes: entries.map(([itemId, pending]) => ({
           event_id: pending.eventId,
           item_id: itemId,
           quantity: pending.quantity,
           reason: "browser rapid stock update",
-        }),
-      });
-      state.pendingStocktakes.delete(itemId);
-      if (response.household) state.household = response.household;
-      saved += 1;
+        })),
+      }),
+    });
+    const returnedIds = (response.events || []).map((event) => event.event_id).sort();
+    if (response.batch_id !== batchId || response.event_count !== entries.length ||
+        JSON.stringify(returnedIds) !== JSON.stringify(expectedIds)) {
+      throw new Error("Сервер не подтвердил состав сохранённой группы.");
+    }
+    saved = true;
+    state.pendingStocktakes.clear();
+    state.stocktakeBatchId = null;
+    state.stocktakeNeedsRetry = false;
+    if (response.household) state.household = response.household;
+  } catch (error) {
+    failure = error;
+    state.stocktakeNeedsRetry = true;
+  } finally {
+    state.savingStocktakes = false;
+    try {
+      await refreshOperationalState();
     } catch (error) {
-      failure = error;
-      break;
+      refreshFailure = error;
+      renderHome();
     }
   }
 
-  state.savingStocktakes = false;
-  try {
-    await refreshOperationalState();
-  } catch (error) {
-    failure ||= error;
-    renderHome();
-  }
-
   if (failure) {
-    const progress = saved ? `Сохранено изменений: ${saved}. ` : "";
-    showToast(`${progress}${friendlyError(failure)}`, true);
-  } else {
-    showToast(`Запасы обновлены. Сохранено изменений: ${saved}.`);
+    showToast(`Сохранение не подтверждено: ${friendlyError(failure)}. Повторите тот же запрос или отмените и обновите остатки.`, true);
+  } else if (refreshFailure) {
+    showToast(`Все ${entries.length} изменений сохранены, но обновить экран не удалось: ${friendlyError(refreshFailure)}`, true);
+  } else if (saved) {
+    showToast(`Запасы обновлены одновременно: ${entries.length} товаров.`);
   }
 }
 
@@ -2323,8 +2356,16 @@ byId("custom-horizon-toggle").addEventListener("click", invalidateUsualBasketPre
 byId("product-search").addEventListener("input", renderProductPicker);
 byId("discard-pending-stocktakes").addEventListener("click", () => {
   if (state.savingStocktakes) return;
+  const uncertain = state.stocktakeNeedsRetry;
   state.pendingStocktakes.clear();
+  state.stocktakeBatchId = null;
+  state.stocktakeNeedsRetry = false;
   renderHome();
+  if (uncertain) {
+    refreshOperationalState().catch((error) => {
+      showToast("Не удалось проверить фактические остатки: " + friendlyError(error), true);
+    });
+  }
 });
 byId("save-pending-stocktakes").addEventListener("click", savePendingStocktakes);
 byId("home-filter-toggle").addEventListener("click", () => {

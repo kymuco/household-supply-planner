@@ -229,6 +229,112 @@ class HouseholdOperationsService:
             raise
         return event
 
+    def _existing_stocktake_batch(
+        self,
+        batch_id: HouseholdEventId,
+        prepared: tuple[tuple[StocktakeCommand, Item], ...],
+    ) -> tuple[InventoryCorrection, ...] | None:
+        existing = self.household.repository.get_batch(batch_id.value)
+        if existing is None:
+            return None
+        if len(existing) != len(prepared):
+            raise HouseholdOperationConflictError(
+                f"stocktake batch id conflicts with existing facts: {batch_id}"
+            )
+        for stored, (command, item) in zip(existing, prepared):
+            if (
+                not isinstance(stored, InventoryCorrection)
+                or stored.event_id != command.event_id
+                or stored.item != item
+                or not _same_quantity(stored.quantity_on_hand, command.quantity)
+                or stored.reason != command.reason
+                or (
+                    command.occurred_at is not None
+                    and stored.occurred_at != command.occurred_at
+                )
+            ):
+                raise HouseholdOperationConflictError(
+                    f"stocktake batch id conflicts with existing facts: {batch_id}"
+                )
+        return existing
+
+    def record_stocktake_batch(
+        self,
+        batch_id: HouseholdEventId,
+        commands: tuple[StocktakeCommand, ...],
+    ) -> tuple[InventoryCorrection, ...]:
+        """Commit 1-32 absolute stocktakes as one household fact group.
+
+        A retry must use the same batch/event IDs and identical observations.
+        A failed combined preflight never publishes a prefix of the group.
+        """
+        commands = tuple(commands)
+        if not 1 <= len(commands) <= 32:
+            raise HouseholdOperationError("stocktake batch must contain 1-32 items")
+        if len({command.event_id for command in commands}) != len(commands):
+            raise HouseholdOperationError("stocktake batch contains duplicate event ids")
+        if len({command.item_id for command in commands}) != len(commands):
+            raise HouseholdOperationError("stocktake batch contains duplicate item ids")
+
+        prepared_list: list[tuple[StocktakeCommand, Item]] = []
+        for command in commands:
+            item, dimensions = self._item(command.item_id)
+            if command.quantity.dimension not in dimensions:
+                raise HouseholdOperationError(
+                    "stocktake quantity dimension is incompatible with configured item packages: "
+                    f"{command.item_id}"
+                )
+            prepared_list.append((command, item))
+        prepared = tuple(sorted(prepared_list, key=lambda pair: pair[0].event_id))
+
+        previous = self._existing_stocktake_batch(batch_id, prepared)
+        if previous is not None:
+            return previous
+        if any(
+            self.household.repository.get(command.event_id) is not None
+            for command, _ in prepared
+        ):
+            raise HouseholdOperationConflictError(
+                "stocktake batch event id already belongs to another fact"
+            )
+
+        recorded_at = self._now()
+        try:
+            events = tuple(
+                InventoryCorrection(
+                    event_id=command.event_id,
+                    item=item,
+                    quantity_on_hand=command.quantity,
+                    occurred_at=command.occurred_at or recorded_at,
+                    recorded_at=recorded_at,
+                    reason=command.reason,
+                )
+                for command, item in prepared
+            )
+        except ValueError as exc:
+            raise HouseholdOperationError(str(exc)) from exc
+
+        history = self.household.history()
+        candidate = HouseholdHistory(history.events + events)
+        project_household_state(candidate, as_of=recorded_at)
+        depletion_learning_reports(candidate, as_of=recorded_at)
+        try:
+            self.household.repository.append_batch(batch_id.value, events)
+        except HouseholdEventRepositoryError as exc:
+            # A lost response or concurrent exact submission is safe to retry.
+            raced = self._existing_stocktake_batch(batch_id, prepared)
+            if raced is not None:
+                return raced
+            if any(
+                self.household.repository.get(command.event_id) is not None
+                for command, _ in prepared
+            ):
+                raise HouseholdOperationConflictError(
+                    "stocktake batch event id already belongs to another fact"
+                ) from exc
+            raise
+        return events
+
     def _planned_packs(self, record: PlanRecord, sku: SKU) -> int:
         result = record.result.to_mapping()
         purchases = result.get("purchases")

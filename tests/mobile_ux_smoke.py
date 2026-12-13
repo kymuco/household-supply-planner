@@ -225,8 +225,19 @@ def first_batch(browser) -> None:
             By.ID, "stocktake-pending-label"
         ).text
         screenshot(browser, "02-two-pending")
+        # Both pantry edits must use one atomic request, not two partial writes.
+        browser.execute_script("""
+            window.__stockBatchCalls = 0;
+            window.__stockOriginalFetch = window.fetch.bind(window);
+            window.fetch = (...args) => {
+              if (args[0] === "/household/stocktakes/batch") window.__stockBatchCalls++;
+              return window.__stockOriginalFetch(...args);
+            };
+        """)
         browser.find_element(By.ID, "save-pending-stocktakes").click()
         wait.until(lambda d: len(cards(d)) == 2)
+        assert browser.execute_script("return window.__stockBatchCalls") == 1
+        browser.execute_script("window.fetch = window.__stockOriginalFetch;")
         wait.until(lambda d: "hidden" in d.find_element(
             By.ID, "stocktake-actions"
         ).get_attribute("class").split())
@@ -248,6 +259,67 @@ def first_batch(browser) -> None:
         viewport_check(browser, "focused reopened")
         screenshot(browser, "04-focused-after-reopen")
         print("PASS first batch: 2 sequential updates, one save, reopen, toggle", flush=True)
+
+
+def lost_stocktake_response_retry(browser) -> None:
+    """A committed batch must survive a lost HTTP response and exact browser retry."""
+    with demo() as base:
+        prepare_home(browser, base)
+        wait = WebDriverWait(browser, 20)
+        select_stock(browser, "Молоко", "1")
+        select_stock(browser, "Рис", "½")
+        assert api(base, "/household/history")["event_count"] == 0
+
+        # Deliver the first request to the real local server, but make the
+        # browser see a transport failure only after the server has responded.
+        # The second request must preserve the exact same batch and member IDs.
+        browser.execute_script("""
+            window.__stockOriginalFetch = window.fetch.bind(window);
+            window.__stockBatchPayloads = [];
+            window.__dropStocktakeResponse = true;
+            window.fetch = (...args) => {
+              if (args[0] !== "/household/stocktakes/batch") {
+                return window.__stockOriginalFetch(...args);
+              }
+              window.__stockBatchPayloads.push(JSON.parse(args[1].body));
+              const running = window.__stockOriginalFetch(...args);
+              if (window.__dropStocktakeResponse) {
+                window.__dropStocktakeResponse = false;
+                return running.then(response => {
+                  if (!response.ok) return response;
+                  throw new TypeError("simulated lost response after commit");
+                });
+              }
+              return running;
+            };
+        """)
+        browser.find_element(By.ID, "save-pending-stocktakes").click()
+        wait.until(lambda d: "Повторить сохранение" in d.find_element(
+            By.ID, "save-pending-stocktakes"
+        ).text)
+        assert api(base, "/household/history")["event_count"] == 2, (
+            "The first request must already be durably committed before retry"
+        )
+        assert len(browser.execute_script("return window.__stockBatchPayloads;")) == 1
+        assert all(not button.is_enabled() for button in browser.find_elements(
+            By.CSS_SELECTOR, "#home-items .stock-choice"
+        )), "An uncertain batch must not allow changing its member quantities"
+        screenshot(browser, "02b-uncertain-stocktake")
+
+        browser.find_element(By.ID, "save-pending-stocktakes").click()
+        wait.until(lambda d: "hidden" in d.find_element(
+            By.ID, "stocktake-actions"
+        ).get_attribute("class").split())
+        payloads = browser.execute_script("return window.__stockBatchPayloads;")
+        assert len(payloads) == 2, payloads
+        assert payloads[0] == payloads[1], "Retry must keep the exact batch and member IDs"
+        assert len(payloads[0]["stocktakes"]) == 2
+        assert api(base, "/household/history")["event_count"] == 2, (
+            "Retry must not duplicate already committed stocktakes"
+        )
+        assert len(cards(browser)) == 2
+        browser.execute_script("window.fetch = window.__stockOriginalFetch;")
+        print("PASS lost stocktake response: committed first, same IDs retried, no duplicate facts", flush=True)
 
 
 def reminder_reentry(browser) -> None:
@@ -1107,6 +1179,7 @@ def main() -> None:
     with mobile_browser() as browser:
         onboarding_wizard(browser)
         first_batch(browser)
+        lost_stocktake_response_retry(browser)
         reminder_reentry(browser)
         routine_stand_preview(browser)
         recipes_from_home(browser)

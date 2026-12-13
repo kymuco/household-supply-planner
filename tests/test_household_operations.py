@@ -448,3 +448,175 @@ def test_asgi_rejects_ambiguous_or_non_finite_raw_json(body: bytes) -> None:
     )
     assert start["status"] == 400
     assert json.loads(response_body["body"]) == {"error": "invalid_json"}
+
+
+
+def _two_stocktakes():
+    return (
+        StocktakeCommand(HouseholdEventId("bulk-milk"), "milk", Quantity("1", "l")),
+        StocktakeCommand(HouseholdEventId("bulk-oil"), "oil", Quantity("500", "ml")),
+    )
+
+
+def test_stocktake_batch_commits_two_items_and_exact_retry_is_idempotent() -> None:
+    operations, _, clock, _ = build_services()
+    batch_id = HouseholdEventId("stockbatch-1")
+    first = operations.record_stocktake_batch(batch_id, _two_stocktakes())
+    assert [event.event_id.value for event in first] == ["bulk-milk", "bulk-oil"]
+    assert len(operations.history().events) == 2
+    assert operations.state(as_of=BASE).quantity_for("oil") == Quantity("500", "ml")
+    clock.value = BASE + timedelta(hours=1)
+    second = operations.record_stocktake_batch(batch_id, tuple(reversed(_two_stocktakes())))
+    assert second == first
+    assert len(operations.history().events) == 2
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        (
+            StocktakeCommand(HouseholdEventId("valid"), "milk", Quantity("1", "l")),
+            StocktakeCommand(HouseholdEventId("invalid"), "missing", Quantity("1", "kg")),
+        ),
+        (
+            StocktakeCommand(HouseholdEventId("valid"), "milk", Quantity("1", "l")),
+            StocktakeCommand(HouseholdEventId("invalid"), "oil", Quantity("1", "piece")),
+        ),
+        (
+            StocktakeCommand(HouseholdEventId("duplicate"), "milk", Quantity("1", "l")),
+            StocktakeCommand(HouseholdEventId("duplicate"), "oil", Quantity("1", "l")),
+        ),
+        (
+            StocktakeCommand(HouseholdEventId("a"), "milk", Quantity("1", "l")),
+            StocktakeCommand(HouseholdEventId("b"), "milk", Quantity("2", "l")),
+        ),
+    ],
+)
+def test_stocktake_batch_rejects_invalid_group_without_partial_inventory(commands) -> None:
+    operations, _, _, _ = build_services()
+    with pytest.raises((HouseholdOperationError, ValueError)):
+        operations.record_stocktake_batch(HouseholdEventId("batch-invalid"), commands)
+    assert operations.history().events == ()
+
+
+def test_stocktake_batch_rejects_reused_batch_id_or_event_id() -> None:
+    operations, _, _, _ = build_services()
+    operations.record_stocktake_batch(HouseholdEventId("stockbatch-1"), _two_stocktakes())
+    with pytest.raises(HouseholdOperationConflictError):
+        operations.record_stocktake_batch(
+            HouseholdEventId("stockbatch-1"),
+            (
+                StocktakeCommand(HouseholdEventId("bulk-milk"), "milk", Quantity("2", "l")),
+                _two_stocktakes()[1],
+            ),
+        )
+    with pytest.raises(HouseholdOperationConflictError):
+        operations.record_stocktake_batch(HouseholdEventId("stockbatch-2"), _two_stocktakes())
+    assert len(operations.history().events) == 2
+
+
+def test_stocktake_batch_file_journal_restart_and_replay(tmp_path) -> None:
+    base_operations, _, clock, _ = build_services()
+    path = tmp_path / "events"
+
+    def operations_for_file():
+        return HouseholdOperationsService(
+            HouseholdLearningService(FileHouseholdEventRepository(path)),
+            base_operations.catalog, base_operations.plans, clock=clock,
+        )
+
+    first = operations_for_file().record_stocktake_batch(
+        HouseholdEventId("stockbatch-durable"), _two_stocktakes()
+    )
+    assert len(tuple(path.glob("*.json"))) == 0
+    clock.value = BASE + timedelta(minutes=5)
+    restarted = operations_for_file()
+    assert restarted.record_stocktake_batch(
+        HouseholdEventId("stockbatch-durable"), tuple(reversed(_two_stocktakes()))
+    ) == first
+    assert len(restarted.history().events) == 2
+    assert restarted.state(as_of=clock.value).quantity_for("milk") == Quantity("1000", "ml")
+
+
+def test_stocktake_batch_failed_append_never_falls_back_to_partial_singles() -> None:
+    from household_supply.household import HouseholdEventRepositoryError
+
+    class FailedBatchRepo(InMemoryHouseholdEventRepository):
+        def append_batch(self, batch_id, events):
+            raise HouseholdEventRepositoryError("injected batch failure")
+
+    base_operations, _, clock, _ = build_services()
+    repo = FailedBatchRepo()
+    operations = HouseholdOperationsService(
+        HouseholdLearningService(repo), base_operations.catalog, base_operations.plans,
+        clock=clock,
+    )
+    with pytest.raises(HouseholdEventRepositoryError, match="injected"):
+        operations.record_stocktake_batch(HouseholdEventId("batch-failed"), _two_stocktakes())
+    assert repo.history().events == ()
+
+
+def test_stocktake_batch_json_api_validates_and_replays_without_new_events() -> None:
+    _, replenishment, _, _ = build_services()
+    api = HouseholdClosedLoopJsonApi(replenishment)
+    payload = {
+        "batch_id": "stockbatch-api",
+        "stocktakes": [
+            {"event_id": "bulk-milk", "item_id": "milk",
+             "quantity": {"amount": "1", "unit": "l"}},
+            {"event_id": "bulk-oil", "item_id": "oil",
+             "quantity": {"amount": "500", "unit": "ml"}},
+        ],
+    }
+    assert api.accepts_json_body("POST", "/household/stocktakes/batch")
+    first = api.handle("POST", "/household/stocktakes/batch", payload)
+    assert first.status == 201
+    assert first.body["batch_id"] == "stockbatch-api"
+    assert first.body["event_count"] == 2
+    assert len(first.body["events"]) == 2
+    assert api.handle("POST", "/household/stocktakes/batch", payload).status == 201
+    assert api.handle("GET", "/household/history").body["event_count"] == 2
+
+    changed = {
+        **payload,
+        "stocktakes": [dict(payload["stocktakes"][0], quantity={"amount": "2", "unit": "l"}),
+                       payload["stocktakes"][1]],
+    }
+    assert api.handle("POST", "/household/stocktakes/batch", changed).status == 409
+    assert api.handle("GET", "/household/stocktakes/batch").status == 405
+    assert api.handle("POST", "/household/stocktakes/batch?x=1", payload).status == 400
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"batch_id": "b", "stocktakes": []},
+        {"batch_id": "b", "stocktakes": [{}]},
+        {"batch_id": "b", "stocktakes": "not-an-array"},
+        {"batch_id": "b", "stocktakes": [{"event_id": "e", "item_id": "milk",
+            "quantity": {"amount": "1", "unit": "l"}, "unexpected": True}]},
+        {"batch_id": "b", "stocktakes": [], "unexpected": True},
+        {"batch_id": "b", "stocktakes": [{}] * 33},
+    ],
+)
+def test_stocktake_batch_json_rejects_malformed_payload_without_events(payload) -> None:
+    _, replenishment, _, _ = build_services()
+    api = HouseholdClosedLoopJsonApi(replenishment)
+    assert api.handle("POST", "/household/stocktakes/batch", payload).status == 422
+    assert api.handle("GET", "/household/history").body["event_count"] == 0
+
+
+def test_stocktake_batch_uses_existing_asgi_json_transport() -> None:
+    _, replenishment, _, _ = build_services()
+    app = PlanAsgiApp(HouseholdClosedLoopJsonApi(replenishment))
+    sent = asyncio.run(_asgi_request(
+        app, method="POST", path="/household/stocktakes/batch",
+        payload={"batch_id": "batch-asgi", "stocktakes": [
+            {"event_id": "count-asgi", "item_id": "milk",
+             "quantity": {"amount": "1", "unit": "l"}}
+        ]},
+    ))
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = next(m for m in sent if m["type"] == "http.response.body")
+    assert start["status"] == 201
+    assert json.loads(body["body"])["event_count"] == 1
