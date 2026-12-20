@@ -1069,6 +1069,36 @@ def recipe_recommendations_mobile(browser) -> None:
         viewport_check(browser, "recipe recommendations budget preview")
         screenshot(browser, "23-recipes-budget-recommendation")
 
+        portions = browser.find_element(By.ID, "recipe-recommend-servings")
+        assert len(Select(portions).options) == 21
+        assert portions.size["height"] >= 44
+        assert browser.find_element(By.CSS_SELECTOR, 'label[for="recipe-recommend-servings"]').text == "Количество порций"
+        Select(portions).select_by_value("4")
+        assert not browser.find_element(By.ID, "recipe-recommend-results").text
+        assert "заново" in browser.find_element(By.ID, "recipe-recommend-status").text
+        browser.execute_script("arguments[0].scrollIntoView({block: 'center'});", recommend)
+        recommend.click()
+        wait.until(lambda d: "4 порции" in d.find_element(By.ID, "recipe-recommend-results").text)
+        assert browser.find_element(By.CSS_SELECTOR, ".recipe-recommend-card button").is_enabled()
+        # Exercise the shared exact formatter in the real browser, including
+        # decimal strings too small for the general rounded quantity display.
+        assert browser.execute_script("""
+            return [
+                recipeQuantity({amount: "400.000000000000", unit: "ml"}),
+                recipeQuantity({amount: "240.000000000000", unit: "g"}),
+                recipeQuantity({amount: "12.500000000000", unit: "g"}),
+                recipeQuantity({amount: "0.000000000001", unit: "g"}),
+                recipeQuantity({amount: "1E-12", unit: "ml"}),
+                recipeQuantity({amount: "0.000", unit: "pcs"}),
+                recipeQuantity(null)
+            ];
+        """) == ["400 мл", "240 г", "12,5 г", "0,000000000001 г",
+                 "0,000000000001 мл", "0 шт.", "—"]
+        recommendation_text = browser.find_element(By.ID, "recipe-recommend-results").text
+        assert "240 г" in recommendation_text and "800 мл" in recommendation_text
+        assert ".000000000000" not in recommendation_text
+        viewport_check(browser, "four serving recommendations")
+        assert api(base, "/plans?limit=10")["plans"] == []
         open_recipe = browser.find_element(
             By.CSS_SELECTOR, ".recipe-recommend-card button"
         )
@@ -1081,6 +1111,9 @@ def recipe_recommendations_mobile(browser) -> None:
             By.CSS_SELECTOR, ".recipe-card"
         ) if x.get_attribute("data-recipe-id") == "milk-rice")
         assert card.get_attribute("open") is not None
+        card_portions = card.find_element(By.CLASS_NAME, "recipe-card-servings")
+        assert card_portions.get_attribute("value") == "4"
+        assert card_portions.size["height"] >= 44
         assert browser.find_element(By.ID, "plan-budget").get_attribute("value") == "120"
         quote = card.find_element(By.CSS_SELECTOR, ".recipe-actions button")
         browser.execute_script(
@@ -1092,7 +1125,38 @@ def recipe_recommendations_mobile(browser) -> None:
             By.CLASS_NAME, "recipe-quote"
         ).text)
         save = card.find_element(By.CSS_SELECTOR, ".recipe-actions .primary-button")
-        assert save.is_enabled()
+        assert save.is_displayed() and save.is_enabled()
+        assert "4 порции" in card.find_element(By.CLASS_NAME, "recipe-meta").text
+        assert "240 г" in card.text and "800 мл" in card.text
+        assert ".000000000000" not in card.text
+        screenshot(browser, "25-recipes-four-serving-quote")
+        Select(card_portions).select_by_value("3")
+        assert not save.is_displayed()
+        assert "заново" in card.find_element(By.CLASS_NAME, "recipe-quote").text
+        assert api(base, "/plans?limit=10")["plans"] == []
+        quote.click()
+        wait.until(lambda d: save.is_displayed() and save.is_enabled())
+        assert "3 порции" in card.find_element(By.CLASS_NAME, "recipe-meta").text
+        # Budget invalidation rebuilds the DOM, but must not restore a preview.
+        browser.execute_script("""
+            const budget = document.getElementById("plan-budget");
+            budget.value = "121";
+            budget.dispatchEvent(new Event("input", {bubbles: true}));
+        """)
+        card = browser.find_element(By.CSS_SELECTOR, '.recipe-card[data-recipe-id="milk-rice"]')
+        browser.execute_script("arguments[0].open = true;", card)
+        card_portions = card.find_element(By.CLASS_NAME, "recipe-card-servings")
+        assert card_portions.get_attribute("value") == "3"
+        save = card.find_element(By.CSS_SELECTOR, ".recipe-actions .primary-button")
+        assert not save.is_displayed()
+        assert "заново" in card.find_element(By.CLASS_NAME, "recipe-quote").text
+        assert not card.find_elements(By.CSS_SELECTOR, "ul li")
+        assert api(base, "/plans?limit=10")["plans"] == []
+        quote = card.find_element(By.CSS_SELECTOR, ".recipe-actions button")
+        browser.execute_script("arguments[0].scrollIntoView({block: 'center'});", quote)
+        quote.click()
+        wait.until(lambda d: save.is_displayed() and save.is_enabled())
+        viewport_check(browser, "serving aware exact quote")
         browser.execute_script(
             "arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});",
             save,

@@ -9,6 +9,7 @@
   const results = by("recipe-recommend-results");
   const categories = by("recipe-recommend-category");
   const budget = by("recipe-recommend-budget");
+  const servings = by("recipe-recommend-servings");
   const button = by("recipe-recommend-submit");
   let revision = 0;
   let pending = false;
@@ -31,9 +32,6 @@
     if (className) node.className = className;
     parent.appendChild(node);
     return node;
-  }
-  function quantity(q) {
-    return q ? `${q.amount} ${q.unit}` : "—";
   }
   function labelFor(id) {
     return typeof itemName === "function" ? itemName(id) : id;
@@ -65,6 +63,11 @@
       status.textContent = "Этот рецепт больше не доступен в каталоге. Обновите список.";
       return;
     }
+    const portions = match.querySelector(".recipe-card-servings");
+    if (portions) {
+      portions.value = servings.value;
+      portions.dispatchEvent(new Event("change", { bubbles: true }));
+    }
     match.open = true;
     match.scrollIntoView({ block: "center", behavior: "smooth" });
     const quote = match.querySelector(".recipe-actions button");
@@ -84,10 +87,10 @@
       const ingredients = document.createElement("ul");
       for (const ingredient of item.ingredients) {
         const state = ingredient.status === "covered" ? "есть по учёту" :
-          ingredient.status === "short" ? `нужно ещё ${quantity(ingredient.missing)}` :
+          ingredient.status === "short" ? `нужно ещё ${recipeQuantity(ingredient.missing)}` :
             "остаток не проверен";
         line(ingredients, "li",
-          `${labelFor(ingredient.item_id)}: ${quantity(ingredient.required)} — ${state}`);
+          `${labelFor(ingredient.item_id)}: ${recipeQuantity(ingredient.required)} — ${state}`);
       }
       card.appendChild(ingredients);
       const open = line(card, "button", "Открыть рецепт и проверить план", "secondary-button");
@@ -119,6 +122,7 @@
         body: JSON.stringify({
           budget: { amount, currency: "KGS" },
           category: categories.value, limit: 6,
+          ...(servings.value === "" ? {} : { servings: Number(servings.value) }),
         }),
       });
       const data = await response.json().catch(() => ({ error: "invalid_response" }));
@@ -140,6 +144,12 @@
     element.addEventListener("input", invalidate);
     element.addEventListener("change", invalidate);
   }
+  function servingsChanged() {
+    invalidate();
+    status.textContent = "Количество порций изменено. Запустите подбор заново.";
+  }
+  servings.addEventListener("input", servingsChanged);
+  servings.addEventListener("change", servingsChanged);
   form.addEventListener("submit", suggest);
   window.HSMRecipeRecommendations = {
     configure(recipes) {
