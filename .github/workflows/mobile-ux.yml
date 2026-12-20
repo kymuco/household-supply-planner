@@ -1,6 +1,9 @@
 name: Mobile UX Smoke
 
 on:
+  push:
+    branches:
+      - codexia/serving-aware-meal-planning
   pull_request:
     paths:
       - "src/household_supply/web/**"
@@ -17,17 +20,29 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
+          python-version: "3.11"
       - name: Install app and browser harness
         run: python -m pip install -e ".[web]" selenium
+      - name: Check browser and driver
+        run: |
+          google-chrome --version
+          chromedriver --version
+          test "$(google-chrome --version | grep -oE '[0-9]+' | head -1)" = "$(chromedriver --version | grep -oE '[0-9]+' | head -1)"
       - name: Run Chrome mobile smoke (390x844)
-        run: python tests/mobile_ux_smoke.py
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p artifacts/mobile-ux
+          python -u tests/mobile_ux_smoke.py 2>&1 | tee artifacts/mobile-ux/smoke.log
+          grep -Fx MOBILE_UX_SMOKE_OK artifacts/mobile-ux/smoke.log
       - name: Upload mobile screenshots and server logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mobile-ux-390px
           path: artifacts/mobile-ux/
-          if-no-files-found: ignore
+          if-no-files-found: warn
