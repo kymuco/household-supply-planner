@@ -9,6 +9,7 @@
   const results = by("recipe-recommend-results");
   const categories = by("recipe-recommend-category");
   const budget = by("recipe-recommend-budget");
+  const servings = by("recipe-recommend-servings");
   const button = by("recipe-recommend-submit");
   let revision = 0;
   let pending = false;
@@ -52,6 +53,7 @@
     return "Нет полного доступного плана в этом бюджете или нет нужных предложений.";
   }
   function openRecipe(item) {
+    if (servings.value !== "") return;
     const globalBudget = by("plan-budget");
     // The existing exact recipe quote uses the main planner's budget.
     // Keep it consistent with the recommendation the operator just reviewed.
@@ -92,6 +94,10 @@
       card.appendChild(ingredients);
       const open = line(card, "button", "Открыть рецепт и проверить план", "secondary-button");
       open.type = "button";
+      open.disabled = servings.value !== "";
+      if (open.disabled) {
+        line(card, "p", "Точный расчёт для выбранных порций пока недоступен. Для перехода выберите «По рецепту» и повторите подбор.");
+      }
       open.addEventListener("click", () => openRecipe(item));
     }
     status.textContent = `Показано ${data.returned_count} из ${data.available_count} рецептов. ` +
@@ -119,6 +125,7 @@
         body: JSON.stringify({
           budget: { amount, currency: "KGS" },
           category: categories.value, limit: 6,
+          ...(servings.value === "" ? {} : { servings: Number(servings.value) }),
         }),
       });
       const data = await response.json().catch(() => ({ error: "invalid_response" }));
@@ -140,6 +147,12 @@
     element.addEventListener("input", invalidate);
     element.addEventListener("change", invalidate);
   }
+  function servingsChanged() {
+    invalidate();
+    status.textContent = "Количество порций изменено. Запустите подбор заново.";
+  }
+  servings.addEventListener("input", servingsChanged);
+  servings.addEventListener("change", servingsChanged);
   form.addEventListener("submit", suggest);
   window.HSMRecipeRecommendations = {
     configure(recipes) {

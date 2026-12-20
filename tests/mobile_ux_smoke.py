@@ -1069,6 +1069,23 @@ def recipe_recommendations_mobile(browser) -> None:
         viewport_check(browser, "recipe recommendations budget preview")
         screenshot(browser, "23-recipes-budget-recommendation")
 
+        portions = browser.find_element(By.ID, "recipe-recommend-servings")
+        assert len(Select(portions).options) == 21
+        assert portions.size["height"] >= 44
+        assert browser.find_element(By.CSS_SELECTOR, 'label[for="recipe-recommend-servings"]').text == "Количество порций"
+        Select(portions).select_by_value("4")
+        assert not browser.find_element(By.ID, "recipe-recommend-results").text
+        assert "заново" in browser.find_element(By.ID, "recipe-recommend-status").text
+        browser.execute_script("arguments[0].scrollIntoView({block: 'center'});", recommend)
+        recommend.click()
+        wait.until(lambda d: "4 порции" in d.find_element(By.ID, "recipe-recommend-results").text)
+        assert not browser.find_element(By.CSS_SELECTOR, ".recipe-recommend-card button").is_enabled()
+        viewport_check(browser, "four serving recommendations")
+        assert api(base, "/plans?limit=10")["plans"] == []
+        Select(portions).select_by_value("")
+        assert not browser.find_element(By.ID, "recipe-recommend-results").text
+        recommend.click()
+        wait.until(lambda d: "120 сом" in d.find_element(By.ID, "recipe-recommend-results").text)
         open_recipe = browser.find_element(
             By.CSS_SELECTOR, ".recipe-recommend-card button"
         )
