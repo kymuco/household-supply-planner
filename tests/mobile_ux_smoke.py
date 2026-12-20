@@ -1080,6 +1080,23 @@ def recipe_recommendations_mobile(browser) -> None:
         recommend.click()
         wait.until(lambda d: "4 порции" in d.find_element(By.ID, "recipe-recommend-results").text)
         assert browser.find_element(By.CSS_SELECTOR, ".recipe-recommend-card button").is_enabled()
+        # Exercise the shared exact formatter in the real browser, including
+        # decimal strings too small for the general rounded quantity display.
+        assert browser.execute_script("""
+            return [
+                recipeQuantity({amount: "400.000000000000", unit: "ml"}),
+                recipeQuantity({amount: "240.000000000000", unit: "g"}),
+                recipeQuantity({amount: "12.500000000000", unit: "g"}),
+                recipeQuantity({amount: "0.000000000001", unit: "g"}),
+                recipeQuantity({amount: "1E-12", unit: "ml"}),
+                recipeQuantity({amount: "0.000", unit: "pcs"}),
+                recipeQuantity(null)
+            ];
+        """) == ["400 мл", "240 г", "12,5 г", "0,000000000001 г",
+                 "0,000000000001 мл", "0 шт.", "—"]
+        recommendation_text = browser.find_element(By.ID, "recipe-recommend-results").text
+        assert "240 г" in recommendation_text and "800 мл" in recommendation_text
+        assert ".000000000000" not in recommendation_text
         viewport_check(browser, "four serving recommendations")
         assert api(base, "/plans?limit=10")["plans"] == []
         open_recipe = browser.find_element(
@@ -1110,6 +1127,9 @@ def recipe_recommendations_mobile(browser) -> None:
         save = card.find_element(By.CSS_SELECTOR, ".recipe-actions .primary-button")
         assert save.is_displayed() and save.is_enabled()
         assert "4 порции" in card.find_element(By.CLASS_NAME, "recipe-meta").text
+        assert "240 г" in card.text and "800 мл" in card.text
+        assert ".000000000000" not in card.text
+        screenshot(browser, "25-recipes-four-serving-quote")
         Select(card_portions).select_by_value("3")
         assert not save.is_displayed()
         assert "заново" in card.find_element(By.CLASS_NAME, "recipe-quote").text

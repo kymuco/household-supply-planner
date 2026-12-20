@@ -33,9 +33,6 @@
     parent.appendChild(node);
     return node;
   }
-  function quantity(q) {
-    return q ? `${q.amount} ${q.unit}` : "—";
-  }
   function labelFor(id) {
     return typeof itemName === "function" ? itemName(id) : id;
   }
@@ -90,10 +87,10 @@
       const ingredients = document.createElement("ul");
       for (const ingredient of item.ingredients) {
         const state = ingredient.status === "covered" ? "есть по учёту" :
-          ingredient.status === "short" ? `нужно ещё ${quantity(ingredient.missing)}` :
+          ingredient.status === "short" ? `нужно ещё ${recipeQuantity(ingredient.missing)}` :
             "остаток не проверен";
         line(ingredients, "li",
-          `${labelFor(ingredient.item_id)}: ${quantity(ingredient.required)} — ${state}`);
+          `${labelFor(ingredient.item_id)}: ${recipeQuantity(ingredient.required)} — ${state}`);
       }
       card.appendChild(ingredients);
       const open = line(card, "button", "Открыть рецепт и проверить план", "secondary-button");

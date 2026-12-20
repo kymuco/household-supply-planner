@@ -133,6 +133,12 @@ function unitLabel(unit) {
   return labels[unit] || unit;
 }
 
+// Recipe amounts retain the exact decimal value, including tiny nonzero needs.
+function recipeQuantity(quantity) {
+  if (!quantity) return "—";
+  return `${decimalText(quantity.amount).replace(".", ",")} ${unitLabel(quantity.unit)}`;
+}
+
 function humanQuantity(quantity) {
   if (!quantity) return "—";
   let amount = Number(decimalText(quantity.amount));
@@ -1941,9 +1947,9 @@ function renderRecipeList() {
       for (const entry of assessment.ingredients) {
       const row = document.createElement("li");
       const status = entry.status === "covered" ? "есть по учёту"
-        : entry.status === "short" ? `нужно ${humanQuantity(entry.missing)}`
+        : entry.status === "short" ? `нужно ${recipeQuantity(entry.missing)}`
         : "остаток неизвестен";
-      row.textContent = `${itemName(entry.item_id)} — ${humanQuantity(entry.required)}; ${status}`;
+      row.textContent = `${itemName(entry.item_id)} — ${recipeQuantity(entry.required)}; ${status}`;
       ingredients.appendChild(row);
       }
     }
