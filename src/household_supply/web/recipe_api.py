@@ -92,8 +92,8 @@ class RecipeWebApi:
                 return JsonApiResponse(405, {"error": "method_not_allowed"})
             try:
                 data = _require_mapping(payload, label="recipe recommendations")
-                if set(data) - {"budget", "category", "limit"} or "budget" not in data:
-                    raise JsonPayloadError("expected budget, optional category and limit only")
+                if set(data) - {"budget", "category", "limit", "servings"} or "budget" not in data:
+                    raise JsonPayloadError("expected budget, optional category, limit and servings only")
                 budget = _parse_money(data["budget"], label="budget")
                 category = data.get("category", "all")
                 if not isinstance(category, str) or not 1 <= len(category) <= 80:
@@ -101,10 +101,13 @@ class RecipeWebApi:
                 limit = data.get("limit", 6)
                 if type(limit) is not int or not 1 <= limit <= 6:
                     raise JsonPayloadError("recommendation limit must be integer 1-6")
+                servings = data.get("servings")
+                if "servings" in data and (type(servings) is not int or not 1 <= servings <= 20):
+                    raise JsonPayloadError("servings must be integer 1-20")
                 ranked = recommend_recipes(
                     recipes=pack, household=self.household, planner=self.planner,
                     budget=budget, category=category, limit=limit,
-                    clock=self.clock,
+                    clock=self.clock, servings=servings,
                 )
                 return JsonApiResponse(200, {
                     "recommendations": list(ranked.recommendations),

@@ -12,7 +12,7 @@ from decimal import Decimal
 from typing import Callable
 
 from household_supply.application.recipe_assessment import (
-    RecipeAssessment, assess_recipe, recipe_missing_request,
+    RecipeAssessment, assess_recipe, recipe_missing_request, validate_servings,
 )
 from household_supply.application.recipe_catalog import CuratedRecipe
 from household_supply.application.service import ApplicationMarketError, ApplicationPlanner
@@ -45,6 +45,7 @@ def recommend_recipes(
     category: str,
     limit: int,
     clock: Callable[[], datetime],
+    servings: int | None = None,
 ) -> RecipeRecommendations:
     """Rank at most six matching recipes with bounded current market quotes.
 
@@ -53,6 +54,7 @@ def recommend_recipes(
     purchase. The household history is checked after every external quote
     so stale stock cannot be marketed as current.
     """
+    validate_servings(servings)
     if not 1 <= limit <= MAX_RECOMMENDATION_QUOTES:
         raise ValueError("recommendation limit must be 1-6")
     if budget.amount < 0:
@@ -69,7 +71,7 @@ def recommend_recipes(
     if household.history() != history:
         raise RecipeRecommendationConflict("household changed during recipe assessment")
 
-    inspected = [assess_recipe(entry, household=state) for entry in subset]
+    inspected = [assess_recipe(entry, household=state, servings=servings) for entry in subset]
     # Decide which items to quote *before* contacting the market. This protects
     # the live provider from an unbounded scan of the entire recipe catalog.
     priority = {"covered": 0, "short": 1, "unverified": 2}
@@ -120,7 +122,7 @@ def recommend_recipes(
             "name": recipe.recipe.name,
             "category": recipe.category,
             "cuisine": recipe.cuisine,
-            "servings": str(recipe.recipe.servings),
+            "servings": str(assessment.effective_servings),
             "pantry_status": status,
             "verdict": verdict,
             "missing_count": assessment.missing_count,

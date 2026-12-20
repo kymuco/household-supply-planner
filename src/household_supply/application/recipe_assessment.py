@@ -29,16 +29,29 @@ class RecipeAssessment:
     ingredients: tuple[RecipeIngredientAssessment, ...]
     status: str  # "covered", "short", "unverified"
     missing_demands: tuple[RequestedItem, ...]
+    servings: int | None = None
+
+    @property
+    def effective_servings(self) -> Decimal:
+        return self.recipe.recipe.servings if self.servings is None else Decimal(self.servings)
 
     @property
     def missing_count(self) -> int:
         return len(self.missing_demands)
 
 
-def assess_recipe(recipe: CuratedRecipe, *, household: HouseholdState) -> RecipeAssessment:
+def validate_servings(servings: int | None) -> None:
+    if servings is not None and (type(servings) is not int or not 1 <= servings <= 20):
+        raise ValueError("servings must be integer 1-20")
+
+
+def assess_recipe(
+    recipe: CuratedRecipe, *, household: HouseholdState, servings: int | None = None,
+) -> RecipeAssessment:
     """Unknown quantity is not zero: no quote can be authoritative for it."""
+    validate_servings(servings)
     source = MealDemandSource(
-        f"recipe:{recipe.recipe.id}", (MealRequest(recipe.recipe, recipe.recipe.servings),)
+        f"recipe:{recipe.recipe.id}", (MealRequest(recipe.recipe, recipe.recipe.servings if servings is None else servings),)
     )
     compilation = compile_demand_sources((source,))
     ingredients: list[RecipeIngredientAssessment] = []
@@ -72,7 +85,7 @@ def assess_recipe(recipe: CuratedRecipe, *, household: HouseholdState) -> Recipe
         state = "short"
     else:
         state = "covered"
-    return RecipeAssessment(recipe, tuple(ingredients), state, tuple(missing))
+    return RecipeAssessment(recipe, tuple(ingredients), state, tuple(missing), servings)
 
 
 def recipe_missing_request(assessment: RecipeAssessment, *, budget: Money) -> ApplicationPlanRequest | None:
