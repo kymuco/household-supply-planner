@@ -1924,14 +1924,28 @@ function renderRecipeList() {
     meta.className = "recipe-meta";
     meta.textContent = `${recipe.cuisine} · ${recipe.category} · ${recipe.servings} порции`;
     const ingredients = document.createElement("ul");
-    for (const entry of recipe.ingredients) {
+    const portionsLabel = document.createElement("label");
+    const portions = document.createElement("select");
+    portions.className = "recipe-card-servings";
+    portions.id = `recipe-servings-${recipe.recipe_id}`;
+    portionsLabel.htmlFor = portions.id;
+    portionsLabel.textContent = "Количество порций";
+    portions.add(new Option("По рецепту", ""));
+    for (let n = 1; n <= 20; n++) portions.add(new Option(String(n), String(n)));
+    function showAssessment(assessment) {
+      meta.textContent = `${recipe.cuisine} · ${recipe.category} · ${assessment.servings} порции`;
+      summary.textContent = `${recipe.name} · ${recipeStatusText(assessment)}`;
+      ingredients.replaceChildren();
+      for (const entry of assessment.ingredients) {
       const row = document.createElement("li");
       const status = entry.status === "covered" ? "есть по учёту"
         : entry.status === "short" ? `нужно ${humanQuantity(entry.missing)}`
         : "остаток неизвестен";
       row.textContent = `${itemName(entry.item_id)} — ${humanQuantity(entry.required)}; ${status}`;
       ingredients.appendChild(row);
+      }
     }
+    showAssessment(recipe);
     const steps = document.createElement("ol");
     for (const step of recipe.steps) {
       const row = document.createElement("li");
@@ -1952,8 +1966,20 @@ function renderRecipeList() {
     result.className = "recipe-quote";
     result.setAttribute("aria-live", "polite");
     let pendingPreviewId = null;
+    let localRevision = 0;
+    let previewRevision = -1;
+    portions.addEventListener("change", () => {
+      ++localRevision;
+      pendingPreviewId = null;
+      confirmButton.classList.add("hidden");
+      ingredients.replaceChildren();
+      meta.textContent = `${recipe.cuisine} · ${recipe.category} · ${portions.value || recipe.servings} порции`;
+      summary.textContent = `${recipe.name} · требуется расчёт`;
+      result.textContent = "Количество порций изменено. Проверьте стоимость заново.";
+    });
     quoteButton.addEventListener("click", async () => {
       const generation = state.recipeQuoteRevision;
+      const local = ++localRevision;
       pendingPreviewId = null;
       confirmButton.classList.add("hidden");
       quoteButton.disabled = true;
@@ -1965,9 +1991,11 @@ function renderRecipeList() {
           method: "POST",
           body: JSON.stringify({
             budget: {amount: budget, currency: byId("plan-currency").value},
+            ...(portions.value === "" ? {} : {servings: Number(portions.value)}),
           }),
         });
-        if (generation !== state.recipeQuoteRevision) return;
+        if (generation !== state.recipeQuoteRevision || local !== localRevision) return;
+        showAssessment(data.recipe);
         if (data.recipe.status === "unverified") {
           result.textContent = "Не все остатки проверены. Сначала уточните домашние запасы.";
         } else if (data.recipe.status === "covered") {
@@ -1979,22 +2007,25 @@ function renderRecipeList() {
           result.textContent = `Стоимость упаковок: ${moneyText(data.estimated_purchase_cost)}. ${lines.join("; ")}. Это предпросмотр; список сохраняется отдельно, покупки пока не совершены.`;
           if (data.preview_id) {
             pendingPreviewId = data.preview_id;
+            previewRevision = generation;
             confirmButton.classList.remove("hidden");
           }
         } else {
           result.textContent = "При текущем бюджете или предложениях магазинов не удалось покрыть все недостающие ингредиенты.";
         }
       } catch (error) {
-        if (generation === state.recipeQuoteRevision) result.textContent = friendlyError(error);
+        if (generation === state.recipeQuoteRevision && local === localRevision) result.textContent = friendlyError(error);
       } finally {
         quoteButton.disabled = false;
       }
     });
     confirmButton.addEventListener("click", async () => {
-      if (!pendingPreviewId || confirmButton.disabled) return;
+      if (!pendingPreviewId || confirmButton.disabled || previewRevision !== state.recipeQuoteRevision || !card.isConnected) return;
       const token = pendingPreviewId;
       const generation = state.recipeQuoteRevision;
       confirmButton.disabled = true;
+      portions.disabled = true;
+      quoteButton.disabled = true;
       result.textContent = "Сохраняем показанный список…";
       try {
         const saved = await request(`/recipes/${encodeURIComponent(recipe.recipe_id)}/confirm`, {
@@ -2019,10 +2050,12 @@ function renderRecipeList() {
         }
       } finally {
         confirmButton.disabled = false;
+        portions.disabled = false;
+        quoteButton.disabled = false;
       }
     });
     actions.append(quoteButton, confirmButton, result);
-    card.append(summary, meta, ingredients, steps, actions);
+    card.append(summary, portionsLabel, portions, meta, ingredients, steps, actions);
     if (recipe.source_url) {
       const link = document.createElement("a");
       link.href = recipe.source_url;

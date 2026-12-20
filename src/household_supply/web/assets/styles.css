@@ -791,3 +791,6 @@ body.onboarding-open { overflow: hidden; }
 /* Serving selection: native keyboard and touch control. */
 #recipe-recommend-servings { min-height: 44px; font-size: 1rem; }
 #recipe-recommend-servings:focus-visible { outline: 3px solid currentColor; outline-offset: 2px; }
+
+.recipe-card-servings { display: block; width: 100%; max-width: 100%; box-sizing: border-box; min-height: 44px; font-size: 1rem; margin-block: 8px; }
+.recipe-card-servings:focus-visible { outline: 3px solid currentColor; outline-offset: 2px; }

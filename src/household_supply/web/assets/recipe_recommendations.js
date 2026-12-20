@@ -53,7 +53,6 @@
     return "Нет полного доступного плана в этом бюджете или нет нужных предложений.";
   }
   function openRecipe(item) {
-    if (servings.value !== "") return;
     const globalBudget = by("plan-budget");
     // The existing exact recipe quote uses the main planner's budget.
     // Keep it consistent with the recommendation the operator just reviewed.
@@ -66,6 +65,11 @@
     if (!match) {
       status.textContent = "Этот рецепт больше не доступен в каталоге. Обновите список.";
       return;
+    }
+    const portions = match.querySelector(".recipe-card-servings");
+    if (portions) {
+      portions.value = servings.value;
+      portions.dispatchEvent(new Event("change", { bubbles: true }));
     }
     match.open = true;
     match.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -94,10 +98,6 @@
       card.appendChild(ingredients);
       const open = line(card, "button", "Открыть рецепт и проверить план", "secondary-button");
       open.type = "button";
-      open.disabled = servings.value !== "";
-      if (open.disabled) {
-        line(card, "p", "Точный расчёт для выбранных порций пока недоступен. Для перехода выберите «По рецепту» и повторите подбор.");
-      }
       open.addEventListener("click", () => openRecipe(item));
     }
     status.textContent = `Показано ${data.returned_count} из ${data.available_count} рецептов. ` +

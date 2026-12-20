@@ -1079,13 +1079,9 @@ def recipe_recommendations_mobile(browser) -> None:
         browser.execute_script("arguments[0].scrollIntoView({block: 'center'});", recommend)
         recommend.click()
         wait.until(lambda d: "4 порции" in d.find_element(By.ID, "recipe-recommend-results").text)
-        assert not browser.find_element(By.CSS_SELECTOR, ".recipe-recommend-card button").is_enabled()
+        assert browser.find_element(By.CSS_SELECTOR, ".recipe-recommend-card button").is_enabled()
         viewport_check(browser, "four serving recommendations")
         assert api(base, "/plans?limit=10")["plans"] == []
-        Select(portions).select_by_value("")
-        assert not browser.find_element(By.ID, "recipe-recommend-results").text
-        recommend.click()
-        wait.until(lambda d: "120 сом" in d.find_element(By.ID, "recipe-recommend-results").text)
         open_recipe = browser.find_element(
             By.CSS_SELECTOR, ".recipe-recommend-card button"
         )
@@ -1098,6 +1094,9 @@ def recipe_recommendations_mobile(browser) -> None:
             By.CSS_SELECTOR, ".recipe-card"
         ) if x.get_attribute("data-recipe-id") == "milk-rice")
         assert card.get_attribute("open") is not None
+        card_portions = card.find_element(By.CLASS_NAME, "recipe-card-servings")
+        assert card_portions.get_attribute("value") == "4"
+        assert card_portions.size["height"] >= 44
         assert browser.find_element(By.ID, "plan-budget").get_attribute("value") == "120"
         quote = card.find_element(By.CSS_SELECTOR, ".recipe-actions button")
         browser.execute_script(
@@ -1109,7 +1108,16 @@ def recipe_recommendations_mobile(browser) -> None:
             By.CLASS_NAME, "recipe-quote"
         ).text)
         save = card.find_element(By.CSS_SELECTOR, ".recipe-actions .primary-button")
-        assert save.is_enabled()
+        assert save.is_displayed() and save.is_enabled()
+        assert "4 порции" in card.find_element(By.CLASS_NAME, "recipe-meta").text
+        Select(card_portions).select_by_value("3")
+        assert not save.is_displayed()
+        assert "заново" in card.find_element(By.CLASS_NAME, "recipe-quote").text
+        assert api(base, "/plans?limit=10")["plans"] == []
+        quote.click()
+        wait.until(lambda d: save.is_displayed() and save.is_enabled())
+        assert "3 порции" in card.find_element(By.CLASS_NAME, "recipe-meta").text
+        viewport_check(browser, "serving aware exact quote")
         browser.execute_script(
             "arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});",
             save,
