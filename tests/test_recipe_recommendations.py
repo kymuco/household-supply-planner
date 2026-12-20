@@ -257,3 +257,71 @@ def test_requested_servings_reject_invalid_values(tmp_path):
             "servings": value,
         })
         assert response.status == 422, (value, response.body)
+
+
+def test_servings_recommend_quote_confirm_preserves_exact_plan(tmp_path):
+    from decimal import Decimal
+    from household_supply.application.persistence import PlanId
+
+    api = build_demo_app(tmp_path).api
+    _stock(api, "rice", "150", "g", 1)
+    _stock(api, "milk", "500", "ml", 2)
+    history = api.handle("GET", "/household/history").body
+    budget = {"amount": "1000", "currency": "KGS"}
+    payload = {"budget": budget, "servings": 4}
+    recommendation = api.handle("POST", "/recipes/recommend", payload)
+    assert recommendation.status == 200, recommendation.body
+    candidate = recommendation.body["recommendations"][0]
+    path = "/recipes/" + candidate["recipe_id"]
+    default = api.handle("POST", path + "/quote", {"budget": budget})
+    assert default.status == 200
+    assert default.body["recipe"]["servings"] == "2"
+    assert default.body["recipe"]["status"] == "covered"
+    assert default.body["preview_id"] is None
+    quote = api.handle("POST", path + "/quote", payload)
+    assert quote.status == 200, quote.body
+    assert quote.body["recipe"]["servings"] == candidate["servings"] == "4"
+    assert quote.body["estimated_purchase_cost"] == candidate["estimated_purchase_cost"]
+    assert quote.body["plan"]["status"] == "feasible"
+    for entry in candidate["ingredients"]:
+        actual = next(x for x in quote.body["recipe"]["ingredients"] if x["item_id"] == entry["item_id"])
+        for key in ("required", "missing", "recorded_on_hand"):
+            assert Decimal(actual[key]["amount"]) == Decimal(entry[key]["amount"])
+            assert actual[key]["unit"] == entry[key]["unit"]
+    token = quote.body["preview_id"]
+    assert token
+    assert api.handle("GET", "/plans?limit=10").body["plans"] == []
+    assert api.handle("GET", "/household/history").body == history
+    service = api.recipe_api.confirmation
+    assert api.handle("POST", path + "/confirm", {"preview_id": token, "servings": 2}).status == 422
+    confirmed = api.handle("POST", path + "/confirm", {"preview_id": token})
+    assert confirmed.status == 201, confirmed.body
+    record = service.plans.get(PlanId(token))
+    basis = record.request.to_mapping()["decision_basis"]
+    assert basis["servings"] == "4"
+    assert {x["item_id"]: Decimal(x["quantity"]["amount"]) for x in basis["explicit_needs"]} == {
+        "rice": Decimal(90), "milk": Decimal(300),
+    }
+    assert token not in service.pending
+    retry = api.handle("POST", path + "/confirm", {"preview_id": token})
+    assert retry.status == 201 and retry.body == confirmed.body
+    assert len(api.handle("GET", "/plans?limit=10").body["plans"]) == 1
+    assert api.handle("GET", "/household/history").body == history
+
+
+def test_servings_quote_validation_and_stale_preview(tmp_path):
+    api = build_demo_app(tmp_path).api
+    _stock(api, "rice", "150", "g", 1)
+    _stock(api, "milk", "500", "ml", 2)
+    path = "/recipes/milk-rice"
+    budget = {"amount": "1000", "currency": "KGS"}
+    for value in (None, True, False, 0, 21, 2.0, "4", [], {}):
+        bad = api.handle("POST", path + "/quote", {"budget": budget, "servings": value})
+        assert bad.status == 422, (value, bad.body)
+    quote = api.handle("POST", path + "/quote", {"budget": budget, "servings": 4})
+    assert quote.status == 200 and quote.body["preview_id"]
+    _stock(api, "milk", "600", "ml", 3)
+    history = api.handle("GET", "/household/history").body
+    assert api.handle("POST", path + "/confirm", {"preview_id": quote.body["preview_id"]}).status == 409
+    assert api.handle("GET", "/plans?limit=10").body["plans"] == []
+    assert api.handle("GET", "/household/history").body == history

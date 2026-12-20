@@ -17,7 +17,7 @@ from household_supply.application.recipe_commit import (
     RecipePlanCommitService, RecipeStalePreview,
 )
 from household_supply.application.recipe_assessment import (
-    RecipeAssessment, assess_recipe, recipe_missing_request,
+    RecipeAssessment, assess_recipe, recipe_missing_request, validate_servings,
 )
 from household_supply.application.recipe_recommendations import (
     RecipeRecommendationConflict, recommend_recipes,
@@ -32,12 +32,22 @@ def _quantity(value: Quantity | None) -> dict[str, str] | None:
     return None if value is None else {"amount": format(value.amount.normalize(), "f"), "unit": value.unit}
 
 
+def _parse_servings(data: Mapping[str, Any]) -> int | None:
+    if "servings" not in data:
+        return None
+    servings = data["servings"]
+    if servings is None:
+        raise JsonPayloadError("servings must be integer 1-20")
+    validate_servings(servings)
+    return servings
+
+
 def _recipe_body(assessment: RecipeAssessment) -> dict[str, Any]:
     recipe = assessment.recipe
     return {
         "recipe_id": recipe.recipe.id,
         "name": recipe.recipe.name,
-        "servings": str(recipe.recipe.servings),
+        "servings": str(assessment.effective_servings),
         "category": recipe.category,
         "cuisine": recipe.cuisine,
         "source_url": recipe.source_url,
@@ -101,9 +111,7 @@ class RecipeWebApi:
                 limit = data.get("limit", 6)
                 if type(limit) is not int or not 1 <= limit <= 6:
                     raise JsonPayloadError("recommendation limit must be integer 1-6")
-                servings = data.get("servings")
-                if "servings" in data and (type(servings) is not int or not 1 <= servings <= 20):
-                    raise JsonPayloadError("servings must be integer 1-20")
+                servings = _parse_servings(data)
                 ranked = recommend_recipes(
                     recipes=pack, household=self.household, planner=self.planner,
                     budget=budget, category=category, limit=limit,
@@ -182,19 +190,20 @@ class RecipeWebApi:
                 )
 
             obj = _require_mapping(payload, label="recipe quote")
-            _require_keys(obj, label="recipe quote", required={"budget"})
+            _require_keys(obj, label="recipe quote", required={"budget"}, optional={"servings"})
+            servings = _parse_servings(obj)
             budget = _parse_money(obj["budget"], label="budget")
             if budget.amount < 0:
                 raise JsonPayloadError("recipe budget cannot be negative")
             if self.confirmation is None:
                 assessment = assess_recipe(
-                    recipe, household=self.household.state(as_of=self.clock())
+                    recipe, household=self.household.state(as_of=self.clock()), servings=servings,
                 )
                 request = recipe_missing_request(assessment, budget=budget)
                 planned = self.planner.plan(request) if request is not None else None
                 preview_id = None
             else:
-                staged = self.confirmation.preview(recipe, budget=budget)
+                staged = self.confirmation.preview(recipe, budget=budget, servings=servings)
                 assessment = staged.assessment
                 planned = staged.result
                 preview_id = staged.preview_id

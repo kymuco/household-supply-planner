@@ -45,7 +45,7 @@ def _decision_basis(
         "preview_id": preview_id,
         "recipe_id": recipe.id,
         "recipe_name": recipe.name,
-        "servings": str(recipe.servings),
+        "servings": str(assessment.effective_servings),
         "household_event_ids": [event.event_id.value for event in history.events],
         "ingredients": [
             {
@@ -95,12 +95,16 @@ class RecipePlanCommitService:
     pending: dict[str, _PendingRecipe] = field(default_factory=dict, init=False, repr=False)
     lock: RLock = field(default_factory=RLock, init=False, repr=False)
 
-    def preview(self, recipe: CuratedRecipe, *, budget: Money) -> RecipeStagedPreview:
+    def preview(
+        self, recipe: CuratedRecipe, *, budget: Money, servings: int | None = None,
+    ) -> RecipeStagedPreview:
         as_of = self.plans.clock()
         if as_of.tzinfo is None or as_of.utcoffset() is None:
             raise ValueError("recipe preview clock must be timezone-aware")
         history = self.household.history()
-        assessment = assess_recipe(recipe, household=self.household.state(as_of=as_of))
+        assessment = assess_recipe(
+            recipe, household=self.household.state(as_of=as_of), servings=servings,
+        )
         if history != self.household.history():
             raise RecipeStalePreview("household inventory changed during recipe assessment")
         request = recipe_missing_request(assessment, budget=budget)
