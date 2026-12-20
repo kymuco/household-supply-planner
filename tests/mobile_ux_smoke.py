@@ -1117,6 +1117,25 @@ def recipe_recommendations_mobile(browser) -> None:
         quote.click()
         wait.until(lambda d: save.is_displayed() and save.is_enabled())
         assert "3 порции" in card.find_element(By.CLASS_NAME, "recipe-meta").text
+        # Budget invalidation rebuilds the DOM, but must not restore a preview.
+        browser.execute_script("""
+            const budget = document.getElementById("plan-budget");
+            budget.value = "121";
+            budget.dispatchEvent(new Event("input", {bubbles: true}));
+        """)
+        card = browser.find_element(By.CSS_SELECTOR, '.recipe-card[data-recipe-id="milk-rice"]')
+        browser.execute_script("arguments[0].open = true;", card)
+        card_portions = card.find_element(By.CLASS_NAME, "recipe-card-servings")
+        assert card_portions.get_attribute("value") == "3"
+        save = card.find_element(By.CSS_SELECTOR, ".recipe-actions .primary-button")
+        assert not save.is_displayed()
+        assert "заново" in card.find_element(By.CLASS_NAME, "recipe-quote").text
+        assert not card.find_elements(By.CSS_SELECTOR, "ul li")
+        assert api(base, "/plans?limit=10")["plans"] == []
+        quote = card.find_element(By.CSS_SELECTOR, ".recipe-actions button")
+        browser.execute_script("arguments[0].scrollIntoView({block: 'center'});", quote)
+        quote.click()
+        wait.until(lambda d: save.is_displayed() and save.is_enabled())
         viewport_check(browser, "serving aware exact quote")
         browser.execute_script(
             "arguments[0].scrollIntoView({block: 'center', behavior: 'instant'});",

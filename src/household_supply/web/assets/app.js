@@ -24,6 +24,7 @@ const state = {
   usualBasketPreviewRevision: 0,
   recipes: [],
   recipeQuoteRevision: 0,
+  recipeServings: new Map(),
   weightCandidates: [],
   weightEstimateRevision: 0,
   weightEstimateSupported: false,
@@ -1932,6 +1933,7 @@ function renderRecipeList() {
     portionsLabel.textContent = "Количество порций";
     portions.add(new Option("По рецепту", ""));
     for (let n = 1; n <= 20; n++) portions.add(new Option(String(n), String(n)));
+    portions.value = state.recipeServings.get(recipe.recipe_id) ?? "";
     function showAssessment(assessment) {
       meta.textContent = `${recipe.cuisine} · ${recipe.category} · ${assessment.servings} порции`;
       summary.textContent = `${recipe.name} · ${recipeStatusText(assessment)}`;
@@ -1968,15 +1970,21 @@ function renderRecipeList() {
     let pendingPreviewId = null;
     let localRevision = 0;
     let previewRevision = -1;
-    portions.addEventListener("change", () => {
+    function clearServingAssessment() {
       ++localRevision;
       pendingPreviewId = null;
       confirmButton.classList.add("hidden");
       ingredients.replaceChildren();
       meta.textContent = `${recipe.cuisine} · ${recipe.category} · ${portions.value || recipe.servings} порции`;
       summary.textContent = `${recipe.name} · требуется расчёт`;
-      result.textContent = "Количество порций изменено. Проверьте стоимость заново.";
+      result.textContent = "Проверьте стоимость заново для выбранного количества порций.";
+    }
+    portions.addEventListener("change", () => {
+      if (portions.value === "") state.recipeServings.delete(recipe.recipe_id);
+      else state.recipeServings.set(recipe.recipe_id, portions.value);
+      clearServingAssessment();
     });
+    if (portions.value !== "") clearServingAssessment();
     quoteButton.addEventListener("click", async () => {
       const generation = state.recipeQuoteRevision;
       const local = ++localRevision;
