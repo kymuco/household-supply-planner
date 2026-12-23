@@ -1147,34 +1147,105 @@ def recipe_recommendations_mobile(browser) -> None:
         assert card.get_attribute("open") is not None, "F-08: budget refresh collapsed recipe"
         card_portions = card.find_element(By.CLASS_NAME, "recipe-card-servings")
         assert card_portions.get_attribute("value") == "3"
-        # Snapshot the current focus at render time, not when refresh starts.
+        # Hold the actual GET response after native fetch completes, before
+        # production request()/loadRecipes() can consume it. No timing sleeps.
         continuity = browser.execute_async_script("""
             const done = arguments[arguments.length - 1];
+            const nativeFetch = window.fetch;
             const list = document.getElementById("recipes-list");
-            const cards = [...list.querySelectorAll(".recipe-card")];
-            const first = cards.find(c => c.dataset.recipeId === "milk-rice");
-            const second = cards.find(c => c !== first);
-            if (!second) { done({error: "need two recipes"}); return; }
-            second.open = true;
-            const ids = [first.dataset.recipeId, second.dataset.recipeId];
-            first.querySelector("summary").focus();
-            let release;
-            const pending = new Promise(resolve => { release = resolve; });
-            pending.then(() => {
-                renderRecipeList();
-                const current = [...list.querySelectorAll(".recipe-card")];
-                const focused = document.activeElement;
-                const open = ids.every(id => current.some(c => c.dataset.recipeId === id && c.open));
-                const focus = focused === current.find(c => c.dataset.recipeId === ids[1])
-                    .querySelector(".recipe-card-servings");
-                document.getElementById("plan-budget").focus();
-                renderRecipeList();
-                done({open, focus, outside: document.activeElement.id === "plan-budget"});
-            });
-            second.querySelector(".recipe-card-servings").focus();
-            release();
+            const cards = () => [...list.querySelectorAll(".recipe-card")];
+            const find = id => cards().find(c => c.dataset.recipeId === id);
+            const firstId = "milk-rice";
+            const secondId = cards().find(c => c.dataset.recipeId !== firstId)?.dataset.recipeId;
+            const outside = document.getElementById("refresh-recipes");
+            async function refresh(before, during, transform = null) {
+                let release, arrived, failed;
+                const gate = new Promise(resolve => { release = resolve; });
+                const ready = new Promise((resolve, reject) => {
+                    arrived = resolve; failed = reject;
+                });
+                let calls = 0;
+                window.fetch = async function(input, options) {
+                    const url = new URL(input instanceof Request ? input.url : input, location.href);
+                    if (url.pathname !== "/recipes") return nativeFetch.call(window, input, options);
+                    calls++;
+                    try {
+                        const response = await nativeFetch.call(window, input, options);
+                        if (!response.ok) throw new Error("GET /recipes: " + response.status);
+                        arrived();
+                        await gate;
+                        if (!transform) return response;
+                        const payload = await response.json();
+                        return new Response(JSON.stringify(transform(payload)), {
+                            status: response.status, headers: {"Content-Type": "application/json"}
+                        });
+                    } catch (error) { failed(error); throw error; }
+                };
+                let pending;
+                try {
+                    before();
+                    pending = loadRecipes();
+                    await Promise.race([ready, pending.then(() => {
+                        throw new Error("loadRecipes completed before response gate");
+                    })]);
+                    during();
+                    release();
+                    await pending;
+                    if (calls !== 1) throw new Error("Expected exactly one GET /recipes");
+                } finally {
+                    release();
+                    window.fetch = nativeFetch;
+                    if (pending) await pending;
+                }
+            }
+            (async () => {
+                if (!secondId) throw new Error("need two recipes");
+                const first = () => find(firstId);
+                const second = () => find(secondId);
+                const focus = el => {
+                    el.focus();
+                    if (document.activeElement !== el) throw new Error("focus precondition failed");
+                };
+                const bothOpen = () => first().open && second().open;
+                const select = () => second().querySelector(".recipe-card-servings");
+                await refresh(() => {
+                    first().open = true; second().open = true;
+                    focus(first().querySelector("summary"));
+                }, () => focus(select()));
+                const open = bothOpen();
+                const current = document.activeElement === select();
+                await refresh(() => focus(select()), () => focus(outside));
+                const external = document.activeElement === outside && bothOpen();
+                // A source link is available only while its recipe has a URL.
+                // Use a genuine response with that field removed, not a fake DOM.
+                const sourceId = cards().find(c => c.querySelector("a"))?.dataset.recipeId;
+                if (!sourceId) throw new Error("need a recipe with a source link");
+                await refresh(() => {
+                    find(sourceId).open = true;
+                    focus(find(sourceId).querySelector("a"));
+                }, () => {}, payload => ({
+                    ...payload, recipes: payload.recipes.map(r =>
+                        r.recipe_id === sourceId ? {...r, source_url: null} : r)
+                }));
+                const unavailable = !find(sourceId).querySelector("a")
+                    && document.activeElement === document.body;
+                await refresh(() => {
+                    second().open = true; focus(second().querySelector("summary"));
+                }, () => {}, payload => ({
+                    ...payload, recipes: payload.recipes.filter(r => r.recipe_id !== secondId)
+                }));
+                const removed = !second() && document.activeElement === document.body
+                    && first().open;
+                // Restore the unmodified real catalog for subsequent smoke checks.
+                await loadRecipes();
+                done({open, current, external, unavailable, removed});
+            })().catch(error => done({error: String(error)}));
         """)
-        assert continuity == {"open": True, "focus": True, "outside": True}, continuity
+        assert continuity == {
+            "open": True, "current": True, "external": True,
+            "unavailable": True, "removed": True,
+        }, continuity
+        print("PASS F-08: real GET /recipes response gate and focus continuity", flush=True)
         card = browser.find_element(By.CSS_SELECTOR, '.recipe-card[data-recipe-id="milk-rice"]')
         card_portions = card.find_element(By.CLASS_NAME, "recipe-card-servings")
         print("PASS F-08: disclosure and current focus continuity", flush=True)
