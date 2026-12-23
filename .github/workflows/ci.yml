@@ -47,3 +47,22 @@ jobs:
 
       - name: Compile Python sources
         run: python -m compileall -q src examples tests
+
+  recipe-client:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run recipe client regressions
+        run: |
+          set -e
+          node tests/recipe_confirm_intent.cjs
+          node tests/recipe_confirm_refresh.cjs
+          node tests/recipe_confirm_parallel.cjs
+          echo RECIPE_CLIENT_REGRESSIONS_OK
