@@ -1970,6 +1970,10 @@ function renderRecipeList() {
     confirmButton.type = "button";
     confirmButton.className = "primary-button hidden";
     confirmButton.textContent = "Сохранить список недостающих продуктов";
+    const retryRefresh = document.createElement("button");
+    retryRefresh.type = "button";
+    retryRefresh.className = "secondary-button hidden";
+    retryRefresh.textContent = "Обновить данные";
     const result = document.createElement("p");
     result.className = "recipe-quote";
     result.setAttribute("aria-live", "polite");
@@ -1977,6 +1981,7 @@ function renderRecipeList() {
     let localRevision = 0;
     let previewRevision = -1;
     function clearServingAssessment() {
+      retryRefresh.classList.add("hidden");
       ++localRevision;
       pendingPreviewId = null;
       confirmButton.classList.add("hidden");
@@ -1994,6 +1999,7 @@ function renderRecipeList() {
     quoteButton.addEventListener("click", async () => {
       const generation = state.recipeQuoteRevision;
       const local = ++localRevision;
+      retryRefresh.classList.add("hidden");
       pendingPreviewId = null;
       confirmButton.classList.add("hidden");
       quoteButton.disabled = true;
@@ -2033,6 +2039,30 @@ function renderRecipeList() {
         quoteButton.disabled = false;
       }
     });
+    async function refreshSavedRecipe(savedPlan) {
+      const generation = state.recipeQuoteRevision;
+      const local = localRevision;
+      const current = () => card.isConnected && generation === state.recipeQuoteRevision && local === localRevision;
+      retryRefresh.disabled = true;
+      retryRefresh.textContent = "Обновляем данные…";
+      try {
+        await refreshOperationalState();
+        if (savedPlan) renderPlan(savedPlan);
+        if (current()) {
+          retryRefresh.classList.add("hidden");
+          result.textContent = "Список сохранён. Запасы не изменены; покупки подтвердите отдельно.";
+        }
+      } catch (error) {
+        if (current()) {
+          result.textContent = "Список сохранён. Не удалось обновить данные. Повторно сохранять список не нужно.";
+          retryRefresh.classList.remove("hidden");
+        }
+      } finally {
+        retryRefresh.disabled = false;
+        retryRefresh.textContent = "Обновить данные";
+      }
+    }
+    retryRefresh.addEventListener("click", () => refreshSavedRecipe());
     confirmButton.addEventListener("click", async () => {
       if (!pendingPreviewId || confirmButton.disabled || previewRevision !== state.recipeQuoteRevision || !card.isConnected) return;
       const token = pendingPreviewId;
@@ -2042,33 +2072,36 @@ function renderRecipeList() {
       quoteButton.disabled = true;
       result.textContent = "Сохраняем показанный список…";
       try {
-        const saved = await request(`/recipes/${encodeURIComponent(recipe.recipe_id)}/confirm`, {
-          method: "POST",
-          body: JSON.stringify({preview_id: token}),
-        });
+        let saved;
+        try {
+          saved = await request(`/recipes/${encodeURIComponent(recipe.recipe_id)}/confirm`, {
+            method: "POST",
+            body: JSON.stringify({preview_id: token}),
+          });
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 409) {
+            pendingPreviewId = null;
+            confirmButton.classList.add("hidden");
+            result.textContent = "Остатки или время предпросмотра изменились. Рассчитайте заново.";
+          } else {
+            result.textContent = friendlyError(error);
+          }
+          return;
+        }
         pendingPreviewId = null;
         confirmButton.classList.add("hidden");
         if (generation === state.recipeQuoteRevision) {
           result.textContent = "Список сохранён. Запасы не изменены; покупки подтвердите отдельно.";
         }
-        await refreshOperationalState();
-        renderPlan(saved.plan);
         showToast("Список недостающих продуктов сохранён.");
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 409) {
-          pendingPreviewId = null;
-          confirmButton.classList.add("hidden");
-          result.textContent = "Остатки или время предпросмотра изменились. Рассчитайте заново.";
-        } else {
-          result.textContent = friendlyError(error);
-        }
+        await refreshSavedRecipe(saved.plan);
       } finally {
         confirmButton.disabled = false;
         portions.disabled = false;
         quoteButton.disabled = false;
       }
     });
-    actions.append(quoteButton, confirmButton, result);
+    actions.append(quoteButton, confirmButton, result, retryRefresh);
     card.append(summary, portionsLabel, portions, meta, ingredients, steps, actions);
     if (recipe.source_url) {
       const link = document.createElement("a");
