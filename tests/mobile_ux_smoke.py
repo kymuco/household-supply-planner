@@ -53,7 +53,33 @@ def api(base: str, path: str, payload: dict | None = None) -> dict:
 
 
 @contextmanager
-def demo():
+def demo(*, f08_recipes: bool = False):
+    # Only the F-08 scenario needs an additional attributed recipe.
+    # Extend the real server's recipe pack, not the browser DOM or assertions.
+    command = [sys.executable, str(ROOT / "examples" / "m11_local_web.py")]
+    if f08_recipes:
+        command = [sys.executable, "-c", """
+from dataclasses import replace
+from examples import m11_local_web
+from household_supply.web import recipe_api
+
+original_pack = recipe_api.available_recipe_pack
+
+def fixture_pack(catalog):
+    pack = original_pack(catalog)
+    milk_rice = next(entry for entry in pack if entry.recipe.id == "milk-rice")
+    second = replace(
+        milk_rice,
+        recipe=replace(milk_rice.recipe, id="f08-fixture-rice", name="Рис (F-08)"),
+        category="гарнир",
+        source_url="https://example.invalid/f08-recipe",
+        attribution="Synthetic F-08 smoke fixture",
+    )
+    return (*pack, second)
+
+recipe_api.available_recipe_pack = fixture_pack
+m11_local_web.main()
+"""]
     with tempfile.TemporaryDirectory(prefix="mobile-ux-household-") as folder:
         port = free_port()
         base = f"http://127.0.0.1:{port}"
@@ -61,8 +87,7 @@ def demo():
         with log_path.open("wb") as log:
             server = subprocess.Popen(
                 [
-                    sys.executable,
-                    str(ROOT / "examples" / "m11_local_web.py"),
+                    *command,
                     "--serve", "--host", "127.0.0.1",
                     "--port", str(port), "--data-dir", folder,
                 ],
@@ -1001,7 +1026,7 @@ def mixed_receipt_review_mobile(browser) -> None:
 
 def recipe_recommendations_mobile(browser) -> None:
     """#28: category/budget recommendations, pantry truth, exact plan handoff."""
-    with demo() as base:
+    with demo(f08_recipes=True) as base:
         browser.get(base + "/")
         wait = WebDriverWait(browser, 20)
         wait.until(lambda d: d.find_element(By.CSS_SELECTOR, "#connection-status.online"))
