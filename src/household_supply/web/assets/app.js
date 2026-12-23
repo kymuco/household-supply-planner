@@ -8,6 +8,7 @@ const state = {
   history: [],
   activePlan: null,
   activeContext: null,
+  planViewRevision: 0,
   mustHaves: new Map(),
   pendingStocktakes: new Map(),
   savingStocktakes: false,
@@ -253,6 +254,7 @@ function setConnection(online, text) {
 }
 
 function setView(name) {
+  if (state.view !== name) ++state.planViewRevision;
   state.view = name;
   for (const button of document.querySelectorAll("[data-view]")) {
     button.classList.toggle("active", button.dataset.view === name);
@@ -1476,6 +1478,7 @@ function renderPlan(record, context = null, options = {}) {
 }
 
 async function openStoredPlan(planId) {
+  ++state.planViewRevision;
   try {
     const record = await request(`/plans/${encodeURIComponent(planId)}`);
     renderPlan(record, null);
@@ -1859,6 +1862,7 @@ async function previewUsualBasket() {
         confirmButton.disabled = true;
         confirmButton.textContent = "Сохраняем…";
         try {
+          ++state.planViewRevision;
           const saved = await request("/household/usual-basket/confirm", {
             method: "POST",
             body: JSON.stringify({
@@ -2039,7 +2043,7 @@ function renderRecipeList() {
         quoteButton.disabled = false;
       }
     });
-    async function refreshSavedRecipe(savedPlan) {
+    async function refreshSavedRecipe(savedPlan, viewRevision) {
       const generation = state.recipeQuoteRevision;
       const local = localRevision;
       const current = () => card.isConnected && generation === state.recipeQuoteRevision && local === localRevision;
@@ -2047,7 +2051,7 @@ function renderRecipeList() {
       retryRefresh.textContent = "Обновляем данные…";
       try {
         await refreshOperationalState();
-        if (savedPlan) renderPlan(savedPlan);
+        if (savedPlan && viewRevision === state.planViewRevision) renderPlan(savedPlan);
         if (current()) {
           retryRefresh.classList.add("hidden");
           result.textContent = "Список сохранён. Запасы не изменены; покупки подтвердите отдельно.";
@@ -2066,6 +2070,7 @@ function renderRecipeList() {
     confirmButton.addEventListener("click", async () => {
       if (!pendingPreviewId || confirmButton.disabled || previewRevision !== state.recipeQuoteRevision || !card.isConnected) return;
       const token = pendingPreviewId;
+      const viewRevision = state.planViewRevision;
       const generation = state.recipeQuoteRevision;
       confirmButton.disabled = true;
       portions.disabled = true;
@@ -2094,7 +2099,7 @@ function renderRecipeList() {
           result.textContent = "Список сохранён. Запасы не изменены; покупки подтвердите отдельно.";
         }
         showToast("Список недостающих продуктов сохранён.");
-        await refreshSavedRecipe(saved.plan);
+        await refreshSavedRecipe(saved.plan, viewRevision);
       } finally {
         confirmButton.disabled = false;
         portions.disabled = false;
@@ -2575,6 +2580,7 @@ byId("plan-form").addEventListener("submit", async (event) => {
       horizon_days: String(horizonDays),
       explicit_needs: collectMustHaves(),
     };
+    ++state.planViewRevision;
     const response = await request("/plans", { method: "POST", body: JSON.stringify(payload) });
     renderPlan(response.plan, response.household || null);
     showToast("Покупки готовы.");

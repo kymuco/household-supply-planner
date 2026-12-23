@@ -11,7 +11,7 @@ async function run(source, mode) {
   const confirmButton=button(), retryRefresh=button(), portions=button(), quoteButton=button();
   for (const b of [confirmButton,retryRefresh,portions,quoteButton]) b.classList.owner=b;
   retryRefresh.hidden=true;
-  const result={}, card={isConnected:true}, recipe={recipe_id:"milk-rice"}, state={recipeQuoteRevision:1};
+  const result={}, card={isConnected:true}, recipe={recipe_id:"milk-rice"}, state={recipeQuoteRevision:1, planViewRevision:0};
   let pendingPreviewId="p1", previewRevision=1, localRevision=0, writes=0, reads=0, toasts=0, rendered=0;
   class ApiError extends Error { constructor(status){super("HTTP "+status);this.status=status;} }
   let fail=mode==="refresh409"||mode==="refreshError";
