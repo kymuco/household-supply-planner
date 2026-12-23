@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - codexia/serving-aware-meal-planning
+      - pilot/codexia-20261223
   pull_request:
     paths:
       - "src/household_supply/web/**"
