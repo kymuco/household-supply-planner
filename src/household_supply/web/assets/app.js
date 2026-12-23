@@ -2070,7 +2070,7 @@ function renderRecipeList() {
     confirmButton.addEventListener("click", async () => {
       if (!pendingPreviewId || confirmButton.disabled || previewRevision !== state.recipeQuoteRevision || !card.isConnected) return;
       const token = pendingPreviewId;
-      const viewRevision = state.planViewRevision;
+      const viewRevision = ++state.planViewRevision;
       const generation = state.recipeQuoteRevision;
       confirmButton.disabled = true;
       portions.disabled = true;
