@@ -1920,6 +1920,18 @@ function invalidateRecipeQuotes() {
 
 function renderRecipeList() {
   const list = byId("recipes-list");
+  // Capture only interaction state from the DOM immediately before rebuilding.
+  const openIds = new Set([...list.querySelectorAll(".recipe-card[open]")]
+    .map(card => card.dataset.recipeId));
+  const active = document.activeElement;
+  const activeCard = list.contains(active) ? active.closest(".recipe-card") : null;
+  const focusSelectors = ["summary", ".recipe-card-servings",
+    ".recipe-actions .secondary-button:not(.hidden)", "a"];
+  // Confirmation and retry controls belong to a particular calculation.
+  const focusSelector = activeCard && focusSelectors.find(selector =>
+    active === activeCard.querySelector(selector));
+  const focusedId = activeCard?.dataset.recipeId;
+  let nextFocus = null;
   list.replaceChildren();
   const recipes = state.recipes;
   byId("recipes-status").textContent = recipes.length
@@ -1929,6 +1941,7 @@ function renderRecipeList() {
     const card = document.createElement("details");
     card.className = "recipe-card";
     card.dataset.recipeId = recipe.recipe_id;
+    card.open = openIds.has(card.dataset.recipeId);
     const summary = document.createElement("summary");
     summary.textContent = `${recipe.name} · ${recipeStatusText(recipe)}`;
     const meta = document.createElement("p");
@@ -2117,6 +2130,16 @@ function renderRecipeList() {
       card.appendChild(link);
     }
     list.appendChild(card);
+    if (focusSelector && card.dataset.recipeId === focusedId
+        && (card.open || focusSelector === "summary")) {
+      nextFocus = card.querySelector(focusSelector);
+    }
+  }
+  if (nextFocus && !nextFocus.matches(":disabled")
+      && nextFocus.getClientRects().length
+      && getComputedStyle(nextFocus).visibility === "visible"
+      && document.activeElement === document.body) {
+    nextFocus.focus({preventScroll: true});
   }
 }
 
