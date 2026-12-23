@@ -1144,9 +1144,40 @@ def recipe_recommendations_mobile(browser) -> None:
             budget.dispatchEvent(new Event("input", {bubbles: true}));
         """)
         card = browser.find_element(By.CSS_SELECTOR, '.recipe-card[data-recipe-id="milk-rice"]')
-        browser.execute_script("arguments[0].open = true;", card)
+        assert card.get_attribute("open") is not None, "F-08: budget refresh collapsed recipe"
         card_portions = card.find_element(By.CLASS_NAME, "recipe-card-servings")
         assert card_portions.get_attribute("value") == "3"
+        # Snapshot the current focus at render time, not when refresh starts.
+        continuity = browser.execute_async_script("""
+            const done = arguments[arguments.length - 1];
+            const list = document.getElementById("recipes-list");
+            const cards = [...list.querySelectorAll(".recipe-card")];
+            const first = cards.find(c => c.dataset.recipeId === "milk-rice");
+            const second = cards.find(c => c !== first);
+            if (!second) { done({error: "need two recipes"}); return; }
+            second.open = true;
+            const ids = [first.dataset.recipeId, second.dataset.recipeId];
+            first.querySelector("summary").focus();
+            let release;
+            const pending = new Promise(resolve => { release = resolve; });
+            pending.then(() => {
+                renderRecipeList();
+                const current = [...list.querySelectorAll(".recipe-card")];
+                const focused = document.activeElement;
+                const open = ids.every(id => current.some(c => c.dataset.recipeId === id && c.open));
+                const focus = focused === current.find(c => c.dataset.recipeId === ids[1])
+                    .querySelector(".recipe-card-servings");
+                document.getElementById("plan-budget").focus();
+                renderRecipeList();
+                done({open, focus, outside: document.activeElement.id === "plan-budget"});
+            });
+            second.querySelector(".recipe-card-servings").focus();
+            release();
+        """)
+        assert continuity == {"open": True, "focus": True, "outside": True}, continuity
+        card = browser.find_element(By.CSS_SELECTOR, '.recipe-card[data-recipe-id="milk-rice"]')
+        card_portions = card.find_element(By.CLASS_NAME, "recipe-card-servings")
+        print("PASS F-08: disclosure and current focus continuity", flush=True)
         save = card.find_element(By.CSS_SELECTOR, ".recipe-actions .primary-button")
         assert not save.is_displayed()
         assert "заново" in card.find_element(By.CLASS_NAME, "recipe-quote").text
